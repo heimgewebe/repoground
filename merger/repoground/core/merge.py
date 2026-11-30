@@ -6354,6 +6354,16 @@ def _file_chunk_records(
                 canonical_md_bytes=canonical_md_bytes,
                 canonical_newline_offsets=canonical_newline_offsets,
             )
+        elif (
+            offset is not None
+            and canonical_md_name is not None
+            and offset[0] != canonical_md_name
+            and was_redacted
+            and not truncated
+        ):
+            # A secondary Markdown part is outside canonical citation authority.
+            # Redaction removes source coordinates, not this placement evidence.
+            d["canonical_range_status"] = "noncanonical_split"
 
         # Retrieval-only and noncanonical split chunks must carry
         # their exact redacted text because no canonical artifact exists.

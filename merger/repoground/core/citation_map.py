@@ -188,7 +188,8 @@ def _is_split_mode_noncanonical_chunk(chunk: Dict[str, Any]) -> bool:
       - content_artifact == "merge_md"
       - content_range is present (dict)
       - chunk.path matches source_range.file_path
-      - source_range.status == "declared"
+      - source_range.status == "declared", or an explicitly marked secondary
+        part with unavailable source coordinates and hash-verified inline bytes
     """
     source_range = chunk.get("source_range")
     source_status = chunk.get("source_status")
@@ -206,13 +207,44 @@ def _is_split_mode_noncanonical_chunk(chunk: Dict[str, Any]) -> bool:
 
     chunk_path = chunk.get("path")
     source_file_path = source_range.get("file_path")
-    return (
+    if not (
         isinstance(chunk_path, str)
         and bool(chunk_path)
         and isinstance(source_file_path, str)
         and bool(source_file_path)
         and chunk_path == source_file_path
-        and source_range.get("status") == "declared"
+    ):
+        return False
+
+    if source_range.get("status") == "declared":
+        return True
+
+    # Only the producer's positive secondary-part placement can establish
+    # a redacted noncanonical split. Never invent original source coordinates.
+    if (
+        source_range.get("status") != "unavailable"
+        or chunk.get("canonical_range_status") != "noncanonical_split"
+        or chunk.get("truncated") is not False
+        or set(source_range) != {"file_path", "repo_id", "status"}
+        or source_range.get("repo_id") != chunk.get("repo")
+    ):
+        return False
+
+    content = chunk.get("content")
+    if not isinstance(content, str):
+        return False
+    try:
+        content_bytes = content.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    start = chunk["content_range"].get("start_byte")
+    end = chunk["content_range"].get("end_byte")
+    return (
+        isinstance(start, int) and not isinstance(start, bool)
+        and isinstance(end, int) and not isinstance(end, bool)
+        and 0 <= start < end
+        and end - start == len(content_bytes)
+        and chunk.get("sha256") == hashlib.sha256(content_bytes).hexdigest()
     )
 
 
