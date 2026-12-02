@@ -1,4 +1,4 @@
 # Browser-gate inputs. The Playwright version must match the digest-pinned image.
 -r ../requirements-browser.txt
 # Patched minimum for critical dependency advisories.
-certifi==2026.10.18
+certifi>=2026.10.18
