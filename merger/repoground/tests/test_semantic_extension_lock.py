@@ -111,6 +111,34 @@ def test_constraints_and_lock_package_versions_match() -> None:
     assert locked == constraints
 
 
+@pytest.mark.parametrize(
+    ("relative_path", "package", "floor"),
+    [
+        ("requirements/repoground-runtime.lock.txt", "anyio", (4, 14, 2)),
+        ("requirements/repoground-dev.lock.txt", "anyio", (4, 14, 2)),
+        ("requirements/repoground-dev.lock.txt", "certifi", (2026, 10, 18)),
+        ("requirements/repoground-browser.lock.txt", "certifi", (2026, 10, 18)),
+        (
+            "requirements/repoground-semantic-linux-x86_64-py312.lock.txt",
+            "certifi",
+            (2026, 10, 18),
+        ),
+        (
+            "requirements/repoground-semantic-linux-x86_64-py312.constraints.txt",
+            "certifi",
+            (2026, 10, 18),
+        ),
+    ],
+)
+def test_critical_dependency_floors(relative_path, package, floor) -> None:
+    versions = re.findall(
+        rf"(?m)^{re.escape(package)}==([^\s\\]+)",
+        (ROOT / relative_path).read_text(encoding="utf-8"),
+    )
+    assert versions
+    assert all(tuple(map(int, version.split("."))) >= floor for version in versions)
+
+
 def test_semantic_compiler_is_digest_pinned_and_model_offline() -> None:
     wrapper = (ROOT / "scripts/release/compile_semantic_lock.sh").read_text(
         encoding="utf-8"

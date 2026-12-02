@@ -1,3 +1,6 @@
 # Runtime plus test, lint and service-development inputs.
 -r repoground-runtime.in
 -r ../requirements-dev.txt
+# Patched minimum for critical dependency advisories.
+anyio==4.14.2
+certifi==2026.10.18
