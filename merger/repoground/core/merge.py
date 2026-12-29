@@ -17,6 +17,8 @@ import re
 import unicodedata
 import concurrent.futures
 import functools
+from array import array
+from bisect import bisect_left
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Any, Iterator, NamedTuple, Set
 from dataclasses import dataclass, asdict
@@ -81,6 +83,7 @@ def _write_language_structure_artifact(
     repo_summaries: List[Dict[str, Any]],
     final_dump_index: Optional[Path],
     run_id: str,
+    exclude_root_dirs: tuple[str, ...] = (),
 ) -> Optional[Path]:
     if not enabled:
         return None
@@ -89,6 +92,7 @@ def _write_language_structure_artifact(
         repo_summaries=repo_summaries,
         final_dump_index=final_dump_index,
         run_id=run_id,
+        exclude_root_dirs=exclude_root_dirs,
     )
 
 
@@ -269,6 +273,8 @@ ARTIFACT_CONTRACT_REGISTRY = {
     ArtifactRole.PYTHON_SYMBOL_INDEX_JSON: {"id": "python-symbol-index", "version": "v1"},
     ArtifactRole.PYTHON_CALL_GRAPH_JSON: {"id": "python-call-graph", "version": "v1"},
     ArtifactRole.LANGUAGE_STRUCTURE_JSON: {"id": "language-structure", "version": "v1"},
+    ArtifactRole.RELATIONSHIP_PROJECTION_JSON: {"id": "relationship_projection", "version": "v1"},
+    ArtifactRole.FLAKE_RELATION_EVIDENCE_JSON: {"id": "repoground.flake_relation_evidence_pack", "version": "1.0"},
 }
 
 ARTIFACT_AUTHORITY_REGISTRY = {
@@ -361,6 +367,13 @@ ARTIFACT_AUTHORITY_REGISTRY = {
         "regenerable": True,
         "staleness_sensitive": True,
     },
+    ArtifactRole.FLAKE_RELATION_EVIDENCE_JSON: {
+        "authority": "navigation_index",
+        "canonicality": "derived",
+        "risk_class": "evidence_index",
+        "regenerable": True,
+        "staleness_sensitive": True,
+    },
     ArtifactRole.CLAIM_EVIDENCE_MAP_JSON: {
         "authority": "navigation_index",
         "canonicality": "derived",
@@ -439,6 +452,13 @@ ARTIFACT_AUTHORITY_REGISTRY = {
         "staleness_sensitive": True,
     },
     ArtifactRole.LANGUAGE_STRUCTURE_JSON: {
+        "authority": "navigation_index",
+        "canonicality": "derived",
+        "risk_class": "navigation",
+        "regenerable": True,
+        "staleness_sensitive": True,
+    },
+    ArtifactRole.RELATIONSHIP_PROJECTION_JSON: {
         "authority": "navigation_index",
         "canonicality": "derived",
         "risk_class": "navigation",
@@ -556,13 +576,26 @@ def resolve_canonical_md(md_parts: List[Path]) -> Optional[Path]:  # lenskit:req
     return md_parts[0] if md_parts else None
 
 
-def _line_for_byte(data: bytes, byte_offset: int) -> int:
-    """Return the 1-based line number of the byte at byte_offset in data.
+def _canonical_newline_offsets(data: bytes) -> array:
+    """Index newline byte positions once for this canonical Markdown artifact."""
+    offsets = array("I" if len(data) < 2**32 else "Q")
+    position = data.find(b"\n")
+    while position != -1:
+        offsets.append(position)
+        position = data.find(b"\n", position + 1)
+    return offsets
 
-    Counts the number of newlines in data before byte_offset and adds 1.
-    For an exclusive end_byte, pass max(start_byte, end_byte - 1) to get
-    the line of the last byte in the range without underflowing empty chunks.
+
+def _line_for_byte(
+    data: bytes, byte_offset: int, *, newline_offsets: Optional[array] = None,
+) -> int:
+    """Return the 1-based line number, with optional snapshot-local indexing.
+
+    A newline at byte_offset belongs to the current line, not the next.
+    Negative offsets retain the historical bytes.count behavior.
     """
+    if newline_offsets is not None and byte_offset >= 0:
+        return bisect_left(newline_offsets, byte_offset) + 1
     return data.count(b"\n", 0, byte_offset) + 1
 
 def _validate_agent_json_dict(d: Dict[str, Any], allow_empty_primary: bool = False) -> None:
@@ -717,6 +750,7 @@ class MergeArtifacts:
     other: List[Path] = None
     legacy_bundle_manifest: Optional[Path] = None
     bundle_generation: Optional[Dict[str, Any]] = None
+    relationship_projection: Optional[Path] = None
 
     def __post_init__(self):
         if self.md_parts is None:
@@ -766,6 +800,7 @@ class MergeArtifacts:
         _append_unique_path(paths, self.python_symbol_index)
         _append_unique_path(paths, self.python_call_graph)
         _append_unique_path(paths, self.language_structure)
+        _append_unique_path(paths, self.relationship_projection)
         if self.bundle_manifest:
             paths.append(self.bundle_manifest)
 
@@ -840,6 +875,7 @@ def _publish_merge_artifact_generation(
         python_symbol_index=current(artifacts.python_symbol_index),
         python_call_graph=current(artifacts.python_call_graph),
         language_structure=current(artifacts.language_structure),
+        relationship_projection=current(artifacts.relationship_projection),
         other=[generation.current_path_for(path) for path in artifacts.other],
         legacy_bundle_manifest=flat_bundle_manifest,
         bundle_generation=generation.as_dict(),
@@ -1758,6 +1794,7 @@ REPO_ORDER = [
     "leitstand",
     "heimlern",
     "tools",
+    "commonthing",
     "weltgewebe",
     "vault-gewebe",
 ]
@@ -2542,7 +2579,20 @@ def _record_excluded_noise_dir(
 
     excluded_noise["count"] = count
 
-def scan_repo(repo_root: Path, extensions: Optional[List[str]] = None, path_contains: Optional[str] = None, max_bytes: int = DEFAULT_MAX_BYTES, include_paths: Optional[List[str]] = None, calculate_md5: bool = True, include_hidden: bool = True) -> Dict[str, Any]:
+def _validated_excluded_root_dirs(exclude_root_dirs: Optional[List[str]]) -> frozenset[str]:
+    """Accept only exact top-level source directory names."""
+    names = tuple(exclude_root_dirs or ())
+    if any(
+        not isinstance(name, str)
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name, flags=re.ASCII) is None
+        or name in {".", ".."}
+        for name in names
+    ):
+        raise ValueError("exclude_root_dirs requires safe top-level directory names")
+    return frozenset(names)
+
+
+def scan_repo(repo_root: Path, extensions: Optional[List[str]] = None, path_contains: Optional[str] = None, max_bytes: int = DEFAULT_MAX_BYTES, include_paths: Optional[List[str]] = None, calculate_md5: bool = True, include_hidden: bool = True, exclude_root_dirs: Optional[List[str]] = None) -> Dict[str, Any]:
     """
     Scans a repository and returns a summary dict with file info.
 
@@ -2559,6 +2609,7 @@ def scan_repo(repo_root: Path, extensions: Optional[List[str]] = None, path_cont
 
     ext_filter = set(e.lower() for e in extensions) if extensions else None
     path_filter = path_contains.strip() if path_contains else None
+    excluded_root_set = _validated_excluded_root_dirs(exclude_root_dirs)
 
     # Optimize include_paths check
     include_set = None
@@ -2630,7 +2681,7 @@ def scan_repo(repo_root: Path, extensions: Optional[List[str]] = None, path_cont
         # Filter directories
         keep_dirs = []
         for d in dirnames:
-            if d in SKIP_DIRS:
+            if d in SKIP_DIRS or (dirpath == root_str and d in excluded_root_set):
                 if d in _BUILD_AND_CACHE_DIRS:
                     _record_excluded_noise_dir(repo_root, Path(dirpath) / d, excluded_noise)
                 continue
@@ -2799,6 +2850,7 @@ def scan_repo(repo_root: Path, extensions: Optional[List[str]] = None, path_cont
         "total_bytes": total_bytes,
         "ext_hist": ext_hist,
         "excluded_noise": excluded_noise,
+        **({"excluded_root_dirs": sorted(excluded_root_set)} if excluded_root_set else {}),
     }
 
 def parse_human_size(text: str) -> int:
@@ -5838,6 +5890,7 @@ def build_derived_artifacts(dump_index_path, chunk_path, base_name_func, run_id,
     # Generate bundle-bound Graph source artifacts and compile the Graph Index.
     architecture_graph_path = None
     entrypoints_path = None
+    relationship_projection_path = None
     graph_index_path = None
     source_result = None
     try:
@@ -5862,6 +5915,7 @@ def build_derived_artifacts(dump_index_path, chunk_path, base_name_func, run_id,
         )
         architecture_graph_path = source_result.graph_path
         entrypoints_path = source_result.entrypoints_path
+        relationship_projection_path = source_result.relationships_path
         if debug and source_result.reason:
             print(
                 f"Graph source production {source_result.status}: "
@@ -5882,8 +5936,8 @@ def build_derived_artifacts(dump_index_path, chunk_path, base_name_func, run_id,
                 json.dumps(graph_index_data, indent=2, sort_keys=True),
                 encoding="utf-8",
             )
-            for source_path in (architecture_graph_path, entrypoints_path):
-                if source_path.exists() and source_path not in derived_paths:
+            for source_path in (architecture_graph_path, entrypoints_path, relationship_projection_path):
+                if source_path is not None and source_path.exists() and source_path not in derived_paths:
                     derived_paths.append(source_path)
             derived_paths.append(graph_index_path)
     except ImportError as e:
@@ -5901,7 +5955,7 @@ def build_derived_artifacts(dump_index_path, chunk_path, base_name_func, run_id,
                     file=sys.stderr,
                 )
             if source_result is not None and source_result.produced:
-                for source_path in (architecture_graph_path, entrypoints_path):
+                for source_path in (architecture_graph_path, entrypoints_path, relationship_projection_path):
                     if source_path is None:
                         continue
                     try:
@@ -5910,6 +5964,7 @@ def build_derived_artifacts(dump_index_path, chunk_path, base_name_func, run_id,
                         pass
             architecture_graph_path = None
             entrypoints_path = None
+            relationship_projection_path = None
             graph_index_path = None
         else:
             raise
@@ -5921,17 +5976,18 @@ def build_derived_artifacts(dump_index_path, chunk_path, base_name_func, run_id,
         raise
 
     # Write Derived Manifest
-    derived_map = {}
-    if sqlite_index_path and sqlite_index_path.exists():
-        derived_map[ArtifactRole.SQLITE_INDEX.value] = sqlite_index_path
-    if eval_json_path and eval_json_path.exists():
-        derived_map[ArtifactRole.RETRIEVAL_EVAL_JSON.value] = eval_json_path
-    if architecture_graph_path and architecture_graph_path.exists():
-        derived_map[ArtifactRole.ARCHITECTURE_GRAPH_JSON.value] = architecture_graph_path
-    if entrypoints_path and entrypoints_path.exists():
-        derived_map[ArtifactRole.ENTRYPOINTS_JSON.value] = entrypoints_path
-    if graph_index_path and graph_index_path.exists():
-        derived_map[ArtifactRole.GRAPH_INDEX_JSON.value] = graph_index_path
+    derived_map = {
+        role.value: path
+        for role, path in (
+            (ArtifactRole.SQLITE_INDEX, sqlite_index_path),
+            (ArtifactRole.RETRIEVAL_EVAL_JSON, eval_json_path),
+            (ArtifactRole.ARCHITECTURE_GRAPH_JSON, architecture_graph_path),
+            (ArtifactRole.ENTRYPOINTS_JSON, entrypoints_path),
+            (ArtifactRole.GRAPH_INDEX_JSON, graph_index_path),
+            (ArtifactRole.RELATIONSHIP_PROJECTION_JSON, relationship_projection_path),
+        )
+        if path is not None and path.exists()
+    }
 
     if derived_map:
         derived_manifest_path = generate_derived_manifest(
@@ -6150,6 +6206,7 @@ def _attach_canonical_range(
     md_file_name: str,
     md_start_byte: int,
     canonical_md_bytes: Optional[bytes],
+    canonical_newline_offsets: Optional[array] = None,
 ) -> None:
     """Point the chunk at its canonical Markdown byte range.
 
@@ -6165,8 +6222,13 @@ def _attach_canonical_range(
         # can_sha256 is the exact range hash for canonical_md_bytes[abs_start:abs_end].
         can_chunk = canonical_md_bytes[abs_start:abs_end]
         can_sha256 = hashlib.sha256(can_chunk).hexdigest()
-        can_start_line = _line_for_byte(canonical_md_bytes, abs_start)
-        can_end_line = _line_for_byte(canonical_md_bytes, max(abs_start, abs_end - 1))
+        can_start_line = _line_for_byte(
+            canonical_md_bytes, abs_start, newline_offsets=canonical_newline_offsets,
+        )
+        can_end_line = _line_for_byte(
+            canonical_md_bytes, max(abs_start, abs_end - 1),
+            newline_offsets=canonical_newline_offsets,
+        )
     else:
         # Fall back to source-local values when canonical bytes unavailable.
         can_sha256 = d["sha256"]
@@ -6244,6 +6306,7 @@ def _file_chunk_records(
     md_offsets: Dict[str, Tuple[str, int]],
     canonical_md_name: Optional[str],
     canonical_md_bytes: Optional[bytes],
+    canonical_newline_offsets: Optional[array],
 ) -> List[Dict[str, Any]]:
     """Chunk one included text file into fully annotated chunk rows."""
     # Read content for chunking using the same limit as report to ensure coherence
@@ -6289,7 +6352,18 @@ def _file_chunk_records(
                 md_file_name=offset[0],
                 md_start_byte=offset[1],
                 canonical_md_bytes=canonical_md_bytes,
+                canonical_newline_offsets=canonical_newline_offsets,
             )
+        elif (
+            offset is not None
+            and canonical_md_name is not None
+            and offset[0] != canonical_md_name
+            and was_redacted
+            and not truncated
+        ):
+            # A secondary Markdown part is outside canonical citation authority.
+            # Redaction removes source coordinates, not this placement evidence.
+            d["canonical_range_status"] = "noncanonical_split"
 
         # Retrieval-only and noncanonical split chunks must carry
         # their exact redacted text because no canonical artifact exists.
@@ -6323,6 +6397,10 @@ def generate_chunk_artifacts(
     can_md = resolve_canonical_md(md_paths) if md_paths else None
     canonical_md_name = can_md.name if can_md else None
     canonical_md_bytes = can_md.read_bytes() if (can_md and can_md.exists()) else None
+    canonical_newline_offsets = (
+        _canonical_newline_offsets(canonical_md_bytes)
+        if canonical_md_bytes is not None else None
+    )
 
     all_chunks: List[Dict[str, Any]] = []
 
@@ -6344,6 +6422,7 @@ def generate_chunk_artifacts(
                 md_offsets=md_offsets,
                 canonical_md_name=canonical_md_name,
                 canonical_md_bytes=canonical_md_bytes,
+                canonical_newline_offsets=canonical_newline_offsets,
             )
         )
 
@@ -6759,6 +6838,12 @@ def _write_architecture_summary(
     return arch_path
 
 
+def _source_scope_config_fields(generator_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Include the scope fingerprint only for deliberately reduced snapshots."""
+    scope = generator_info.get("source_scope_exclusions")
+    return {"source_scope_exclusions": scope} if scope else {}
+
+
 def write_reports_v2(
     merges_dir: Path,
     hub: Path,
@@ -6849,6 +6934,7 @@ def write_reports_v2(
         "output_mode": output_mode,
         "redact_secrets": redact_secrets,
         "include_hidden": include_hidden,
+        **_source_scope_config_fields(generator_info),
     }
     config_str = json.dumps(config_payload, sort_keys=True, separators=(",", ":"))
     config_sha256 = hashlib.sha256(config_str.encode("utf-8")).hexdigest()
@@ -7151,6 +7237,7 @@ def write_reports_v2(
         and not p.name.endswith(".architecture_graph.json")
         and not p.name.endswith(".entrypoints.json")
         and not p.name.endswith(".graph_index.json")
+        and not p.name.endswith(".relationship_projection.json")
     ]
 
     dump_indices = [p for p in out_paths if p.name.endswith(".dump_index.json")]
@@ -7161,6 +7248,7 @@ def write_reports_v2(
     architecture_graphs = sorted([p for p in out_paths if p.name.endswith(".architecture_graph.json")], key=lambda p: p.name)
     entrypoint_documents = sorted([p for p in out_paths if p.name.endswith(".entrypoints.json")], key=lambda p: p.name)
     graph_indices = sorted([p for p in out_paths if p.name.endswith(".graph_index.json")], key=lambda p: p.name)
+    relationship_projections = sorted([p for p in out_paths if p.name.endswith(".relationship_projection.json")], key=lambda p: p.name)
     derived_manifests = sorted([p for p in out_paths if p.name.endswith(".derived_index.json")], key=lambda p: p.name)
 
     # Everything else goes to other_paths (but exclude the ones explicitly extracted)
@@ -7273,6 +7361,10 @@ def write_reports_v2(
         )
     if graph_indices:
         _add_artifact(graph_indices[-1], ArtifactRole.GRAPH_INDEX_JSON, "application/json")
+    _add_artifact(
+        relationship_projections[-1] if relationship_projections else None,
+        ArtifactRole.RELATIONSHIP_PROJECTION_JSON, "application/json",
+    )
     if derived_manifests:
         _add_artifact(derived_manifests[-1], ArtifactRole.DERIVED_MANIFEST_JSON, "application/json")
 
@@ -7311,6 +7403,9 @@ def write_reports_v2(
             repo_summaries=repo_summaries,
             final_dump_index=final_dump_index,
             run_id=run_id,
+            exclude_root_dirs=tuple(
+                (generator_info.get("source_scope_exclusions") or {}).get("root_dirs", ())
+            ),
         ),
         role=ArtifactRole.LANGUAGE_STRUCTURE_JSON,
         content_type="application/json",
@@ -7762,6 +7857,7 @@ def write_reports_v2(
         python_symbol_index=python_symbol_index_path,
         python_call_graph=python_call_graph_path,
         language_structure=language_structure_path,
+        relationship_projection=relationship_projections[-1] if relationship_projections else None,
         other=other_paths,
         legacy_bundle_manifest=bundle_manifest_path,
     )

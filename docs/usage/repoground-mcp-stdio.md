@@ -73,7 +73,7 @@ Read-only by default:
 
 
 <!-- repoground-mcp-tools:start -->
-- `bundle_discover`: List healthy existing bundles or select one by repository identity/stem.
+- `bundle_discover`: Discover existing healthy publication stems when they are unknown. Do not refresh or use for routine Git source lookups.
 - `snapshot_status`: Read health, availability and freshness for one selected existing bundle.
 - `ask_context`: Build a cited context pack from one existing RepoGround bundle.
 - `query_existing_index`: Route exact symbol-definition questions to the symbol index; otherwise use exact AND and labelled OR fallback with bounded cited ranges.
@@ -82,8 +82,10 @@ Read-only by default:
 - `live_freshness`: Compare snapshot Git provenance with the configured local checkout without refreshing it.
 - `find_symbol`: Locate Python symbol definitions by name with exact path and line range.
 - `find_references`: List bounded static call sites for a callee name.
-- `get_callers`: Group uniquely resolved callers for one exact target symbol.
+- `get_callers`: Count and list S1-resolved Python callers of a named symbol. For counts use k=1: total_caller_count and total_call_site_count still cover ALL resolved sites, even if callers is truncated. S0/unresolved edges remain uncertain; this is not runtime proof.
 - `get_callees`: Group uniquely resolved outgoing calls for one exact caller symbol.
+- `get_structure_neighborhood`: Read cross-language S1 edges and S0 gaps for a file or symbol ID. For Python caller COUNTS prefer get_callers(name,k=1): it returns global totals without a large neighborhood. Select a healthy publication via repo/stem or bundle_manifest; never refresh.
+- `get_flake_relation_evidence`: Read precomputed S1 Nix Flake input/module declarations and explicit S0 gaps from one immutable manifest-bound bundle. Source and target Git revisions are verified against the publication, without Git, network access or runtime dependency claims.
 <!-- repoground-mcp-tools:end -->
 
 Snapshot-targeting read tools accept either `bundle_manifest` or the agent-facing
@@ -98,7 +100,54 @@ questions through the exact symbol index first. For broader content questions it
 shares `ask_context`'s exact-AND then labelled relaxed-OR retrieval strategy.
 Context is bounded globally and per hit; empty and duplicate excerpts are omitted.
 
+### Precise queries for code navigation
+
+Prefer a concrete filename or code identifier when looking for an implementation or
+its tests. A broad natural-language query with unrelated terms can fall back from
+exact AND retrieval to ranked `or_relaxed` retrieval and miss the target within
+the first `k` results. On a pinned historical benchmark bundle, the concise
+`grabowski_runtime.py` query returned both the runtime source and its entrypoint
+configuration, where a broad runtime-entrypoint query returned neither; the
+`grabowski_job_finalizer.py` query found the implementation omitted by a broader
+finalizer query. See [the reproducible finding](https://github.com/heimgewebe/repoground/issues/1346).
+
+If `retrieval.strategy` is `or_relaxed` or the context pack reports truncated
+evidence, inspect the cited `resolved_ranges`, then narrow the query or use
+`query_existing_index` / `find_symbol` for an exact target. An absent top-`k`
+hit is not proof that a file does not exist. Verify source claims against cited
+ranges and use `live_freshness` separately when current checkout state matters.
+This guidance improves query precision; it does not guarantee recall or correctness.
+
 The call-navigation tools read only bundle-registered `python_call_graph_json` and `python_symbol_index_json` artifacts. They validate artifact integrity and provenance coherence before returning symbol relations. `S1` means one unique local target under the producer's bounded static rules; it does not mean the target executes at runtime. `S0` preserves uncertainty instead of guessing.
+
+### Published cross-language relationships
+
+`get_structure_neighborhood` accepts an exact `target_id` such as
+`file:README.md` or `py:pkg:core.py:function:work`, plus `max_items`
+(default 50, at most 200). Use the same `repo`/`stem` or exact
+`bundle_manifest` selectors as the other read tools.
+
+The result reads the registered `relationship_projection_json` artifact and
+returns incoming/outgoing S1 edges, unresolved S0 hints, coverage and the selected
+manifest, source and generator identities. A bundle without this optional role
+returns `unavailable`; contradictory registration, hashes or provenance return
+`blocked`. Reading never builds a replacement projection from the checkout.
+
+The CLI exposes the same verified reader:
+
+```bash
+python -m merger.repoground.cli.main architecture --relationships \
+  --bundle-manifest /absolute/path/to/run.bundle.manifest.json \
+  --target-id file:README.md --max-items 20
+```
+
+With a startup `--repo-root`, the existing `change_evidence_pack` additionally
+includes a budgeted structural projection for a clean checkout at the requested
+target commit. Its derived Git-tree identity and structural diff hash remain
+separate from the published bundle and the outer textual diff. Dirty or historical
+checkouts retain direct Git evidence and report an explicit S0 structural gap.
+Deletion, rename and omitted-detail gaps remain visible even when a small context
+budget excludes their detailed rows.
 
 Optional explicit write tool:
 

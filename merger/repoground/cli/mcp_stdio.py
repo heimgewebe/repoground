@@ -50,20 +50,29 @@ def _selector_properties() -> dict[str, Any]:
     return {
         "bundle_manifest": {
             "type": ["string", "null"],
-            "description": "Optional exact manifest path inside the startup bundle root.",
+            "description": (
+                "Existing manifest path inside the startup bundle root. "
+                "Exclusive with repo and stem selectors."
+            ),
         },
         "repo": {
             "type": ["string", "null"],
-            "description": "Repository identity such as owner/repository or repository name.",
+            "description": (
+                "Repository identity (prefer owner/repo, e.g. heimgewebe/heim-pc). "
+                "Use with an exact stem for revision-bound reads; never a file path."
+            ),
         },
         "stem": {
             "type": ["string", "null"],
-            "description": "Optional exact snapshot stem.",
+            "description": (
+                "Exact published bundle stem, NOT a Git commit ID or abbreviation. "
+                "Copy from bundle_discover and pair with repo."
+            ),
         },
     }
 
 
-def _tool_definitions(enable_snapshot_create: bool) -> list[dict[str, Any]]:
+def _tool_definitions(enable_snapshot_create: bool, enable_change_evidence: bool = False) -> list[dict[str, Any]]:
     selector = _selector_properties()
 
     def schema(
@@ -80,7 +89,10 @@ def _tool_definitions(enable_snapshot_create: bool) -> list[dict[str, Any]]:
         {
             "name": "bundle_discover",
             "title": "RepoGround bundle discovery",
-            "description": "List healthy existing bundles or select one by repository identity/stem.",
+            "description": (
+                "Discover existing healthy publication stems when they are unknown. "
+                "Do not refresh or use for routine Git source lookups."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -229,7 +241,12 @@ def _tool_definitions(enable_snapshot_create: bool) -> list[dict[str, Any]]:
         (
             "get_callers",
             "RepoGround caller locator",
-            "Group uniquely resolved callers for one exact target symbol.",
+            (
+                "Count and list S1-resolved Python callers of a named symbol. "
+                "For counts use k=1: total_caller_count and total_call_site_count "
+                "still cover ALL resolved sites, even if callers is truncated. "
+                "S0/unresolved edges remain uncertain; this is not runtime proof."
+            ),
         ),
         (
             "get_callees",
@@ -255,6 +272,67 @@ def _tool_definitions(enable_snapshot_create: bool) -> list[dict[str, Any]]:
                         "verbose": {"type": "boolean", "default": False},
                     },
                     ["name"],
+                ),
+                "annotations": _read_annotations(),
+            }
+        )
+    tools.append({
+        "name": "get_structure_neighborhood",
+        "title": "RepoGround structure neighborhood",
+        "description": (
+            "Read cross-language S1 edges and S0 gaps for a file or symbol ID. "
+            "For Python caller COUNTS prefer get_callers(name,k=1): it returns "
+            "global totals without a large neighborhood. Select a healthy "
+            "publication via repo/stem or bundle_manifest; never refresh."
+        ),
+        "inputSchema": schema({
+            "target_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "max_items": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+        }, ["target_id"]),
+        "annotations": _read_annotations(),
+    })
+    tools.append({
+        "name": "get_flake_relation_evidence",
+        "title": "RepoGround cross-repository Flake evidence",
+        "description": (
+            "Read precomputed S1 Nix Flake input/module declarations and explicit S0 "
+            "gaps from one immutable manifest-bound bundle. Source and target "
+            "Git revisions are verified against the publication, without Git, "
+            "network access or runtime dependency claims."
+        ),
+        "inputSchema": schema({
+            "expected_repo": {"type": "string", "minLength": 3, "maxLength": 255},
+            "expected_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        }, ["expected_repo", "expected_commit"]),
+        "annotations": _read_annotations(),
+    })
+    if enable_change_evidence:
+        tools.append(
+            {
+                "name": "change_evidence_pack",
+                "title": "RepoGround PR change evidence",
+                "description": (
+                    "For PR reviews, regressions, test selection and contract changes: "
+                    "read exact base/target commit SHA, Git diff SHA-256, changed ranges "
+                    "and bounded historical bundle hints. Source-backed, read-only; no "
+                    "approval, patch, refresh or merge. Requires server --repo-root."
+                ),
+                "inputSchema": schema(
+                    {
+                        "base_revision": {"type": "string", "minLength": 40, "maxLength": 40},
+                        "target_revision": {"type": "string", "minLength": 40, "maxLength": 40},
+                        "use_case": {
+                            "type": "string",
+                            "enum": ["explain-change", "find-related-tests", "contract-impact",
+                                     "cross-repo-impact", "what-changed-since", "source-and-proof"],
+                            "default": "explain-change",
+                        },
+                        "context_budget_tokens": {
+                            "type": "integer", "minimum": 1, "maximum": 4000, "default": 1200,
+                        },
+                        "expected_diff_sha256": {"type": ["string", "null"]},
+                    },
+                    ["base_revision", "target_revision"],
                 ),
                 "annotations": _read_annotations(),
             }
@@ -775,6 +853,103 @@ class RepoGroundMcpStdioServer:
             binding,
         )
 
+    def _call_structure_neighborhood(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        call_args, manifest, binding = self._selected_call_args(arguments)
+        target = call_args.get("target_id")
+        limit = call_args.get("max_items", 50)
+        if not isinstance(target, str) or not target.strip() or len(target) > 4096:
+            raise McpProtocolError(-32602, "target_id must be a bounded non-empty string")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+            raise McpProtocolError(-32602, "max_items must be between 1 and 200")
+        from merger.repoground.core import mcp_tools
+
+        return self._invoke_bound_tool(
+            mcp_tools.get_structure_neighborhood, call_args, manifest, binding,
+        )
+
+    def _call_flake_relation_evidence(
+        self, arguments: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        call_args, manifest, binding = self._selected_call_args(arguments)
+        expected_repo = call_args.pop("expected_repo", None)
+        expected_commit = call_args.pop("expected_commit", None)
+        if (
+            not isinstance(expected_repo, str) or not expected_repo.strip()
+            or not isinstance(expected_commit, str) or len(expected_commit) != 40
+            or call_args != {"bundle_manifest": str(manifest)}
+        ):
+            raise McpProtocolError(-32602, "exact expected_repo and expected_commit are required")
+        from merger.repoground.core.flake_evidence_pack import (
+            read_flake_evidence_from_manifest,
+        )
+        try:
+            with use_manifest_binding(binding):
+                pack = read_flake_evidence_from_manifest(
+                    manifest, expected_repo=expected_repo,
+                    expected_commit=expected_commit,
+                    expected_manifest_sha256=binding.sha256,
+                )
+        except ManifestBindingError as exc:
+            raise self._manifest_binding_error(exc) from exc
+        except (OSError, ValueError) as exc:
+            return {
+                "kind": "repoground.flake_relation_evidence_pack",
+                "version": "1.0", "status": "blocked",
+                "reason": str(exc)[:250],
+                "evidence": None,
+            }
+        return {
+            **pack, "status": "available",
+            "manifest_sha256": binding.sha256,
+            "does_not_establish": [
+                "runtime_dependency", "active_generation", "running_service",
+                "complete_change_impact",
+            ],
+        }
+
+    def _call_change_evidence_pack(
+        self, arguments: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        if self.repo_root is None:
+            raise McpProtocolError(
+                -32602, "change_evidence_pack requires --repo-root at MCP startup"
+            )
+        from merger.repoground.core.agent_evidence_pack import build_evidence_pack
+
+        try:
+            call_args, manifest, binding = self._selected_call_args(arguments)
+        except McpProtocolError as exc:
+            # A repo with no *healthy* published bundle still has meaningful
+            # Git diffs. Never turn an ambiguous selector, forbidden explicit
+            # manifest, or invalid selection into a silent fallback.
+            missing = (
+                arguments.get("bundle_manifest") is None
+                and isinstance(exc.data, Mapping)
+                and exc.data.get("status") == "missing"
+                and exc.data.get("reason") == "no_matching_healthy_bundle"
+            )
+            if not missing:
+                raise
+            call_args = {
+                key: value for key, value in arguments.items()
+                if key not in {"bundle_manifest", "repo", "stem"}
+            }
+            result = build_evidence_pack(
+                repo_root=self.repo_root, bundle_manifest=None, **call_args,
+            )
+            result["live_freshness"] = {
+                "kind": "repobrief.live_freshness",
+                "status": "not_comparable",
+                "reason": "no_healthy_bundle_available",
+                "implicit_refresh": False,
+            }
+            return result
+
+        call_args["repo_root"] = self.repo_root
+        return self._invoke_bound_tool(
+            build_evidence_pack, call_args, manifest, binding
+        )
+
     def _call_snapshot_create(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         if not self.enable_snapshot_create or self.repo_root is None:
             raise McpProtocolError(-32602, "snapshot_create is disabled")
@@ -801,7 +976,10 @@ class RepoGroundMcpStdioServer:
             "range_get": self._call_range_get,
             "grounding_verify": self._call_grounding_verify,
             "find_symbol": self._call_find_symbol,
+            "get_structure_neighborhood": self._call_structure_neighborhood,
+            "get_flake_relation_evidence": self._call_flake_relation_evidence,
             "snapshot_create": self._call_snapshot_create,
+            "change_evidence_pack": self._call_change_evidence_pack,
         }
         handler = handlers.get(name)
         if handler is not None:
@@ -879,7 +1057,7 @@ class RepoGroundMcpStdioServer:
             return {}
         self._require_operation()
         if method == "tools/list":
-            return {"tools": _tool_definitions(self.enable_snapshot_create)}
+            return {"tools": _tool_definitions(self.enable_snapshot_create, self.repo_root is not None)}
         if method == "tools/call":
             return self._tool_call(params)
         if method == "resources/list":

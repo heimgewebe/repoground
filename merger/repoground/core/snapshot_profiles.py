@@ -117,6 +117,7 @@ ARTIFACT_ORDER = (
     "python_symbol_index_json",
     "python_call_graph_json",
     "language_structure_json",
+    "flake_relation_evidence_json",
 )
 
 BASE_RULES = {
@@ -137,6 +138,7 @@ BASE_RULES = {
     "python_symbol_index_json": REQ_OPTIONAL,
     "python_call_graph_json": REQ_OPTIONAL,
     "language_structure_json": REQ_OPTIONAL,
+    "flake_relation_evidence_json": REQ_OPTIONAL,
 }
 
 PROFILE_ARTIFACT_RULES = {
@@ -206,6 +208,7 @@ PROFILE_ARTIFACT_RULES = {
         "python_symbol_index_json": REQ_EXCLUDED,
         "python_call_graph_json": REQ_EXCLUDED,
         "language_structure_json": REQ_EXCLUDED,
+        "flake_relation_evidence_json": REQ_EXCLUDED,
     },
     "ci-artifact": {
         **BASE_RULES,
@@ -215,6 +218,22 @@ PROFILE_ARTIFACT_RULES = {
         "python_symbol_index_json": REQ_RECOMMENDED,
         "python_call_graph_json": REQ_RECOMMENDED,
     },
+}
+
+
+# Budget removal is distinct from generation availability: recommended artifacts
+# can still back indispensable profile-specific consumer paths. Fleet navigation
+# requires its call graph, so an unattainable fleet budget must fail, not degrade.
+# Unknown/new profiles receive no removal permission by default.
+PROFILE_BUDGET_DROPPABLE_ROLES = {
+    "local-private": ("python_call_graph_json",),
+    "agent-portable": ("python_call_graph_json",),
+    "full-max": ("python_call_graph_json",),
+    "pr-review": ("python_call_graph_json",),
+    "security-export-review": ("python_call_graph_json",),
+    "public-share": (),
+    "ci-artifact": ("python_call_graph_json",),
+    "fleet-context": (),
 }
 
 
@@ -265,6 +284,7 @@ def profile_policy(profile: str) -> dict[str, Any]:
         "artifact_rules": {role: rules[role] for role in ARTIFACT_ORDER},
         "valid_requirements": list(VALID_REQUIREMENTS),
         "export_semantics": profile_export_semantics(profile),
+        "budget_droppable_roles": list(PROFILE_BUDGET_DROPPABLE_ROLES.get(profile, ())),
     }
 
 

@@ -35,7 +35,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .citation_map import byte_range_to_line_range, normalize_canonical_range
+from .citation_map import (
+    _canonical_newline_offsets,
+    byte_range_to_line_range,
+    normalize_canonical_range,
+)
 from .claim_evidence_diagnostics import (
     claim_absence_reason_detail,
     claim_absence_reason_from_manifest,
@@ -319,10 +323,16 @@ def compute_top_files(
                 entry["start"] = min(entry["start"], start_byte)
                 entry["end"] = max(entry["end"], end_byte)
 
+    # Compute newline positions once for all aggregated spans. No index is
+    # retained beyond this pack calculation, and empty input avoids the scan.
+    newline_offsets = _canonical_newline_offsets(canonical_md_bytes) if agg else None
     top: List[TopFile] = []
     for entry in agg.values():
         start_line, end_line = byte_range_to_line_range(
-            canonical_md_bytes, entry["start"], entry["end"]
+            canonical_md_bytes,
+            entry["start"],
+            entry["end"],
+            newline_offsets=newline_offsets,
         )
         top.append(
             TopFile(
@@ -428,6 +438,8 @@ _ROLE_GUIDE = {
     "relation_cards_jsonl": "Relation Card navigation index over supported local import edges",
     "python_symbol_index_json": "Python AST symbol navigation index; static parse only, not runtime truth",
     "python_call_graph_json": "Python AST call-site navigation index; only safe static resolutions, not runtime truth",
+    "relationship_projection_json": "Cross-language directed S1 relations and S0 hints; read with get_structure_neighborhood, retain coverage gaps and canonical source ranges",
+    "flake_relation_evidence_json": "Offline immutable cross-repository Flake S1 declarations, S0 gaps and exact source/target Git pins; not runtime dependency truth",
 }
 
 
