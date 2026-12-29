@@ -1384,3 +1384,78 @@ class TestLiveRepoAddress:
         assert address["status"] == "degraded"
         assert address["reason"] == "snapshot_worktree_dirty"
         assert address["git_dirty"] is True
+
+
+def test_redacted_secondary_part_chunk_remains_noncanonical(tmp_path):
+    from copy import deepcopy
+    from unittest.mock import patch
+    from merger.repoground.core import merge
+
+    source = tmp_path / "demo.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+    fi = merge.FileInfo(
+        "demo", source, Path("demo.py"), source.stat().st_size,
+        True, None, "code", [], ".py",
+    )
+    config = merge._ReportRunConfig(
+        "max", 10000, False, False, 1000, None, None, None, None,
+        "full", False, "dual", True, False,
+    )
+
+    class Redactor:
+        def redact(self, text):
+            return text.replace("x = 1", "x = [REDACTED]"), ["fixture"]
+
+    def records(offsets):
+        with patch.object(
+            merge, "_redact_source_authority_metadata",
+            side_effect=lambda authority, redactor: authority,
+        ):
+            return merge._file_chunk_records(
+                fi, config=config, chunker=merge.Chunker(),
+                redactor=Redactor(), status="full", md_offsets=offsets,
+                canonical_md_name="test_merge.md",
+                canonical_md_bytes=b"primary",
+                canonical_newline_offsets=None,
+            )
+
+    chunk = records({merge._stable_file_id(fi): ("part2.md", 0)})[0]
+    assert chunk["source_range"]["status"] == "unavailable"
+    assert "canonical_range" not in chunk
+    assert "content_range_ref" not in chunk
+    content = b"primary"
+    manifest = _make_bundle(tmp_path, content, [chunk])
+    assert check_manifest_coherence_for_citation_map(manifest).coherent
+    report = produce_citation_map(str(manifest))
+    assert report["status"] == "ok", report["errors"]
+    assert report["citation_map_row_count"] == 0
+
+    canonical = _canonical_range_chunk(content, 0, len(content), "test_merge.md")
+    manifest = _make_bundle(tmp_path, content, [canonical, chunk])
+    assert check_manifest_coherence_for_citation_map(manifest).coherent
+    report = produce_citation_map(str(manifest))
+    assert report["status"] == "ok", report["errors"]
+    assert report["citation_map_row_count"] == 1
+
+    # A missing offset is not evidence that a chunk belongs to a split part.
+    missing_offset = records({})[0]
+    variants = [missing_offset]
+    for key, value in (
+        ("content", "tampered"),
+        ("canonical_range_status", "unknown"),
+        ("sha256", "0" * 64),
+        ("canonical_range", {"artifact_role": "wrong"}),
+        ("content_range_ref", {"artifact_role": "wrong"}),
+        ("truncated", True),
+        ("source_status", "truncated"),
+    ):
+        bad = deepcopy(chunk)
+        bad[key] = value
+        variants.append(bad)
+    bad = deepcopy(chunk)
+    bad["source_range"]["start_byte"] = 0
+    variants.append(bad)
+    for bad in variants:
+        manifest = _make_bundle(tmp_path, content, [bad])
+        assert not check_manifest_coherence_for_citation_map(manifest).coherent
+        assert produce_citation_map(str(manifest))["status"] == "fail"

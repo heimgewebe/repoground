@@ -530,6 +530,28 @@ _DEFINITION_INTENT_RE = re.compile(
 )
 
 
+# Only a single direct implementation-location question is symbol navigation.
+# Compound and explanatory questions keep the normal text route.
+_IMPLEMENTATION_LOCATION_RE = re.compile(
+    r"^\s*(?:where\s+is|wo\s+(?:ist|wird))\s+"
+    r"(?:`(?P<quoted>[A-Za-z_][A-Za-z0-9_]*)`|(?P<plain>[A-Za-z_][A-Za-z0-9_]*))\s+"
+    r"(?:implemented|implementiert)\s*\??\s*$",
+    re.IGNORECASE,
+)
+
+
+# A negative symbol-index lookup is terminal only for explicit, single
+# definition-location questions. Broader explanation queries retain text search.
+_EXPLICIT_SYMBOL_LOCATION_RE = re.compile(
+    r"^\s*(?:where\s+is|wo\s+(?:ist|wird))\s+"
+    r"(?:(?:the|die|der)\s+)?"
+    r"(?:(?:function|class|method|funktion|klasse|methode)\s+)?"
+    r"(?:\x60[A-Za-z_][A-Za-z0-9_]*\x60|[A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"(?:defined|definiert|implemented|implementiert)\s*\??\s*$",
+    re.IGNORECASE,
+)
+
+
 _CALLER_INTENT_PATTERNS = (
     re.compile(
         r"\b(?:who|(?:which|what)\s+(?:python\s+)?functions?)\s+"
@@ -610,7 +632,12 @@ def _call_navigation_intent(query: str) -> tuple[str, str] | None:
 
 def _symbol_definition_intent(query: str) -> str | None:
     """Extract one conservative identifier from an explicit definition question."""
-    if not isinstance(query, str) or not _DEFINITION_INTENT_RE.search(query):
+    if not isinstance(query, str):
+        return None
+    location = _IMPLEMENTATION_LOCATION_RE.fullmatch(query)
+    if location is not None:
+        return location.group("quoted") or location.group("plain")
+    if not _DEFINITION_INTENT_RE.search(query):
         return None
     for pattern in (
         _SYMBOL_IN_BACKTICKS_RE,
@@ -707,12 +734,17 @@ def _symbol_query_result(
         k=max(k, 10),
         verbose=verbose,
     )
+    inner = symbol_result.get("result") if isinstance(symbol_result, dict) else None
+    if (
+        not isinstance(inner, dict)
+        or symbol_result.get("status") != "available"
+        or inner.get("status") != "available"
+    ):
+        # Unavailable or invalid symbol indexes may use the existing text path.
+        return None
     navigation_hits, exact_hit_count = _compact_symbol_hits(
         symbol_result, name=symbol_name, k=k
     )
-    if not navigation_hits:
-        return None
-    inner = symbol_result.get("result") if isinstance(symbol_result, dict) else {}
     from merger.repoground.core.ask_context import (
         _availability_block,
         _context_budget,
@@ -753,27 +785,32 @@ def _symbol_query_result(
         "omissions": [],
         "truncated": exact_hit_count > len(navigation_hits),
     }
-    manifest_path = resolve_manifest_path(bundle_manifest)
-    language_response = _filter_language_structure_for_exact_symbol(
-        load_language_structure_artifact(manifest_path), symbol_name=symbol_name
-    )
-    language_context = _language_structure_for_query(
-        manifest_path,
-        query=symbol_name,
-        k=k,
-        max_bytes=total_context_bytes,
-        preloaded=language_response,
-    )
     language_caveats: list[dict[str, Any]] = []
-    structured_evidence = _merge_language_context(
-        state, language_caveats, language_context
-    )
+    structured_evidence = None
+    if navigation_hits:
+        manifest_path = resolve_manifest_path(bundle_manifest)
+        language_response = _filter_language_structure_for_exact_symbol(
+            load_language_structure_artifact(manifest_path), symbol_name=symbol_name
+        )
+        language_context = _language_structure_for_query(
+            manifest_path,
+            query=symbol_name,
+            k=k,
+            max_bytes=total_context_bytes,
+            preloaded=language_response,
+        )
+        structured_evidence = _merge_language_context(
+            state, language_caveats, language_context
+        )
     result = {
         "kind": READ_ONLY_KIND,
         "version": READ_ONLY_VERSION,
         "tool": "query_existing_index",
         "status": "available",
         "route": "symbol_definition",
+        "evidence_status": (
+            "exact_symbol_match" if navigation_hits else "no_exact_symbol_match"
+        ),
         "intent": {"kind": "symbol_definition", "symbol": symbol_name},
         "retrieval": {
             "raw_query": query,
@@ -812,6 +849,20 @@ def _symbol_query_result(
                     "not source semantics or runtime behavior."
                 ),
             },
+            *(
+                [
+                    {
+                        "kind": "no_exact_symbol_match",
+                        "detail": (
+                            "No matching definition in the available Python symbol index; "
+                            "this does not establish repository absence, other-language "
+                            "coverage or runtime behavior."
+                        ),
+                    }
+                ]
+                if not navigation_hits
+                else []
+            ),
             *language_caveats,
         ],
         "result_semantics": "repobrief.query_existing_index.agent_frontdoor.v1",
@@ -1022,7 +1073,15 @@ def query_existing_index(
             verbose=verbose,
         )
         if routed is not None:
-            return routed
+            if (
+                routed.get("evidence_status") == "no_exact_symbol_match"
+                and not _EXPLICIT_SYMBOL_LOCATION_RE.fullmatch(query)
+            ):
+                # Heuristic symbol extraction is not enough to suppress normal
+                # explanation search on an empty definition lookup.
+                pass
+            else:
+                return routed
 
     pack = build_ask_context_pack(
         bundle_manifest,
@@ -1319,4 +1378,19 @@ def get_callees(
         result,
         "repobrief.call_callees.v1",
         verbose=verbose,
+    )
+
+
+def get_structure_neighborhood(
+    *, bundle_manifest: str | Path, target_id: str, max_items: int = 50,
+) -> dict[str, Any]:
+    """Read bounded cross-language S1/S0 relations from the published bundle."""
+    from merger.repoground.core.relationship_projection_access import read_structure_neighborhood
+
+    result = read_structure_neighborhood(
+        bundle_manifest, target_id=target_id, max_items=max_items,
+    )
+    return _call_navigation_result(
+        "get_structure_neighborhood", result.get("status", "invalid"), result,
+        "repobrief.structure_neighborhood.v1",
     )

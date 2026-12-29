@@ -19,6 +19,7 @@ import os
 import pwd
 import re
 import resource
+import signal
 import shlex
 import shutil
 import sqlite3
@@ -35,6 +36,14 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import yaml
+
+# The installed Fleet wrapper launches Python with -I: the source tree is not
+# on sys.path unless the exact executing script binds its own trusted root.
+# Resolve this file, never cwd/PYTHONPATH, so event imports use the managed
+# release source rather than an unrelated installed merger package.
+_PUBLISHER_SOURCE_ROOT = Path(__file__).resolve(strict=True).parents[2]
+if str(_PUBLISHER_SOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PUBLISHER_SOURCE_ROOT))
 
 
 REPOS_ROOT = Path(
@@ -148,6 +157,7 @@ GENERATOR_INPUT_PATHS = (
     "merger/repoground/cli/__init__.py",
     "merger/repoground/cli/ground.py",
     "merger/repoground/cli/cmd_ground.py",
+    "merger/repoground/architecture",
     "merger/repoground/core",
     "merger/repoground/contracts",
     "merger/repoground/retrieval",
@@ -317,6 +327,7 @@ class PublicationConfig:
     max_bytes: int = 0
     split_size: str = "25MB"
     language_structure: bool = False
+    excluded_root_dirs: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -326,6 +337,8 @@ class PublicationConfig:
             "max_bytes": self.max_bytes,
             "split_size": self.split_size,
             "language_structure": self.language_structure,
+            **({"excluded_root_dirs": list(self.excluded_root_dirs)}
+               if self.excluded_root_dirs else {}),
         }
 
 
@@ -721,6 +734,14 @@ def publication_config(entry: RepoEntry) -> PublicationConfig:
     # use the sidecar, and public-share never routes through this configuration.
     if entry.repo == "vault-gewebe":
         return PublicationConfig(profile="agent-portable", language_structure=True)
+    # Commonworld's tracked releases/ subtree contains historical deployment
+    # copies (~291 MiB). They remain authoritative Git objects, but are not
+    # independent live source for code-navigation agent snapshots.
+    if entry.key == "heimgewebe/commonworld":
+        return PublicationConfig(
+            profile="fleet-context", language_structure=True,
+            excluded_root_dirs=("releases",),
+        )
     return PublicationConfig(profile="fleet-context", language_structure=True)
 
 
@@ -2191,16 +2212,76 @@ def prepare_managed_worktree(
     *,
     expected_repo: Path,
     target: str,
+    authenticated_remote: str | None = None,
 ) -> None:
     with tempfile.TemporaryDirectory(
         prefix="repoground-managed-worktree-gitconfig-",
         dir="/tmp",
     ) as raw_config_root:
+        include_https_auth = False
+        ssh_command: str | None = None
+        if authenticated_remote is not None:
+            transport_env = _authority_git_env()
+            local_config = run(
+                [
+                    "git", "-C", str(expected_repo), "config", "--local",
+                    "--no-includes", "--null", "--list",
+                ],
+                check=False, env=transport_env,
+            )
+            if local_config.returncode != 0:
+                raise RuntimeError("managed source repository local Git config unavailable")
+            entries = _parse_git_config_list_entries(
+                local_config.stdout, label="managed source repository local",
+            )
+            partial_clone = any(
+                key.strip().lower() in _FLEET_MEMBER_PARTIAL_CLONE_KEYS
+                for key, _value in entries
+            )
+            if partial_clone:
+                # A partial clone can lazily fetch blobs during checkout.
+                # Verify the original GitHub origin and reuse the bounded SSH
+                # identity already admitted by remote_head_for_entry. Full
+                # clones have no promisor source and need no additional route.
+                assert_fleet_member_git_transport_safe(
+                    expected_repo, env=transport_env,
+                )
+                observed = run(
+                    [
+                        "git", "-C", str(expected_repo), "config", "--local",
+                        "--no-includes", "--get-all", "remote.origin.url",
+                    ],
+                    check=False, env=transport_env,
+                )
+                if (
+                    observed.returncode != 0
+                    or observed.stdout.splitlines() != [authenticated_remote]
+                    or parse_github_remote(authenticated_remote) is None
+                ):
+                    raise RuntimeError(
+                        "managed source repository origin changed before source worktree"
+                    )
+                if authenticated_remote.lower().startswith("https://"):
+                    include_https_auth = True
+                else:
+                    ssh_command = _fleet_repo_ssh_env(
+                        remote=authenticated_remote,
+                    )["GIT_SSH_COMMAND"]
         env = _managed_worktree_git_env(
             expected_repo,
             safe_global_config=Path(raw_config_root) / "global.gitconfig",
+            include_https_auth=include_https_auth,
         )
+        if ssh_command is not None:
+            env["GIT_SSH_COMMAND"] = ssh_command
         if path.exists() or path.is_symlink():
+            if authenticated_remote is not None:
+                # An existing worktree can carry a separate config.worktree.
+                # Validate that actual checkout before supplying origin SSH or
+                # HTTPS credentials to any cleanup, status or reset operation.
+                assert_fleet_member_git_transport_safe(
+                    path, env=_authority_git_env(),
+                )
             cleanup_managed_disposable_artifacts(
                 path,
                 expected_repo,
@@ -2613,6 +2694,11 @@ _AUTHORITY_GIT_ALLOWED_ORIGIN_CONFIG = frozenset(
 _FLEET_MEMBER_ALLOWED_ORIGIN_CONFIG = _AUTHORITY_GIT_ALLOWED_ORIGIN_CONFIG | frozenset(
     {"remote.origin.prune", "remote.origin.prunetags"}
 )
+# An ordinary Git partial clone is compatible with a pinned GitHub origin,
+# provided both fixed settings are present and remain repository-local.
+_FLEET_MEMBER_PARTIAL_CLONE_KEYS = frozenset(
+    {"remote.origin.promisor", "remote.origin.partialclonefilter"}
+)
 _AUTHORITY_PROXY_ENV_NAMES = frozenset({"all_proxy", "http_proxy", "https_proxy"})
 _AUTHORITY_TLS_ENV_NAMES = frozenset(
     {"curl_ca_bundle", "ssl_cert_dir", "ssl_cert_file"}
@@ -2842,25 +2928,32 @@ def _managed_worktree_git_env(
     repo_path: Path,
     *,
     safe_global_config: Path,
+    include_https_auth: bool = False,
 ) -> dict[str, str]:
-    env = _authority_git_env()
+    # Reuse the existing validated HTTPS credential/TLS constructor when
+    # a partial-commit source checkout may need a lazy GitHub blob fetch.
+    env = (
+        _fleet_repo_git_env(repo_path, safe_global_config=safe_global_config)
+        if include_https_auth else _authority_git_env()
+    )
     env["PATH"] = _fleet_member_credential_helper_path()
     entries = _global_system_checkout_filter_config(repo_path)
     if not entries:
         return env
     if not safe_global_config.is_absolute():
         raise RuntimeError("managed worktree scoped Git config path must be absolute")
-    try:
-        descriptor = os.open(
-            safe_global_config,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
-            0o600,
-        )
-    except OSError as exc:
-        raise RuntimeError(
-            "managed worktree scoped Git configuration is unavailable"
-        ) from exc
-    os.close(descriptor)
+    if env.get("GIT_CONFIG_GLOBAL") != str(safe_global_config):
+        try:
+            descriptor = os.open(
+                safe_global_config,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                0o600,
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                "managed worktree scoped Git configuration is unavailable"
+            ) from exc
+        os.close(descriptor)
 
     writer_env = _authority_git_env()
     for key, value in entries:
@@ -3705,6 +3798,16 @@ def _authority_git_local_config_is_transport_override(key: str) -> bool:
 
 def _fleet_member_local_config_is_transport_override(key: str) -> bool:
     normalized = key.strip().lower()
+    # Git may try every configured promisor remote during a lazy checkout.
+    # Authenticate only the canonical origin; never delegate its SSH identity
+    # or HTTPS credentials to a second promisor source.
+    if normalized == "extensions.partialclone":
+        return True
+    if normalized.startswith("remote.") and normalized.endswith(
+        (".promisor", ".partialclonefilter")
+    ):
+        # Git remote subsection names are case-sensitive (Origin != origin).
+        return key.strip() not in _FLEET_MEMBER_PARTIAL_CLONE_KEYS
     if normalized == "extensions.worktreeconfig":
         return False
     if normalized.startswith("remote.origin."):
@@ -3737,6 +3840,10 @@ def _fleet_member_local_config_entry_is_transport_override(
         return value not in {"--no-tags", "--tags"}
     if normalized == "remote.origin.prunetags":
         return not _fleet_git_boolean_value_allowed(value)
+    if key.strip() == "remote.origin.promisor":
+        return value.casefold() != "true"
+    if key.strip() == "remote.origin.partialclonefilter":
+        return value != "blob:none"
     if _fleet_http_version_config_key_allowed(key):
         return not _fleet_http_version_value_allowed(value)
     if _fleet_github_extra_header_key_allowed(key):
@@ -3950,17 +4057,26 @@ def assert_fleet_member_git_transport_safe(
         for key, _value in local_entries
         if key.strip()
     }
-    unsafe_keys = sorted(
-        {
-            key.strip().lower()
-            for key, value in local_entries
-            if _fleet_member_local_config_entry_is_transport_override(key, value)
-        }
-    )
+    unsafe_keys = {
+        key.strip().lower()
+        for key, value in local_entries
+        if _fleet_member_local_config_entry_is_transport_override(key, value)
+    }
+    partial = {
+        name: [value for key, value in local_entries if key.strip() == name]
+        for name in _FLEET_MEMBER_PARTIAL_CLONE_KEYS
+    }
+    if any(partial.values()) and (
+        len(partial["remote.origin.promisor"]) != 1
+        or partial["remote.origin.promisor"][0].casefold() != "true"
+        or partial["remote.origin.partialclonefilter"] != ["blob:none"]
+    ):
+        # Reject unpaired values, duplicate keys and noncanonical filters.
+        unsafe_keys.update(_FLEET_MEMBER_PARTIAL_CLONE_KEYS)
     if unsafe_keys:
         raise RuntimeError(
             "fleet repository has unsafe local Git transport configuration: "
-            + ", ".join(unsafe_keys)
+            + ", ".join(sorted(unsafe_keys))
         )
 
     if "extensions.worktreeconfig" in local_keys:
@@ -4010,9 +4126,15 @@ def assert_fleet_member_git_transport_safe(
                 {
                     key.strip().lower()
                     for key, value in worktree_entries
-                    if _fleet_member_local_config_entry_is_transport_override(
-                        key,
-                        value,
+                    if (
+                        # A per-worktree origin URL would redirect the lazy fetch
+                        # even when the source checkout origin was authenticated.
+                        key.strip().lower() == "remote.origin.url"
+                        or key.strip().lower() in _FLEET_MEMBER_PARTIAL_CLONE_KEYS
+                        or _fleet_member_local_config_entry_is_transport_override(
+                            key,
+                            value,
+                        )
                     )
                 }
             )
@@ -4125,6 +4247,9 @@ def _run_with_file_size_limit(
         raise RuntimeError("invalid bounded Git fetch file-size limit")
 
     def set_file_size_limit() -> None:
+        # Preserve the Git fetch size cap, but return EFBIG instead of
+        # aborting index-pack with SIGXFSZ (and spawning KDE DrKonqi).
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
         resource.setrlimit(
             resource.RLIMIT_FSIZE,
             (max_file_bytes, max_file_bytes),
@@ -4885,6 +5010,7 @@ def ensure_source_worktree(entry: RepoEntry, ref_segment: str, sha: str) -> Path
             source_wt,
             expected_repo=entry.path,
             target=sha,
+            authenticated_remote=getattr(entry, "remote", None),
         )
         return source_wt
     except ManagedWorktreeDirtyError as exc:
@@ -4909,6 +5035,7 @@ def ensure_source_worktree(entry: RepoEntry, ref_segment: str, sha: str) -> Path
         replacement,
         expected_repo=entry.path,
         target=sha,
+        authenticated_remote=getattr(entry, "remote", None),
     )
     try:
         receipt_path = record_source_recovery(
@@ -5987,6 +6114,49 @@ def prune_all_special(
     ]
 
 
+def _flakeref_target_for_published_heim_pc(
+    source_wt: Path, registry_repository: str,
+) -> str | None:
+    """One opt-in real Fleet proof, not an inferred transitive dependency graph."""
+    if registry_repository != "heimgewebe__heim-pc":
+        return None
+    source = run(
+        ["git", "-C", str(source_wt), "show", "HEAD:flake.lock"],
+        check=False,
+    )
+    if source.returncode != 0 or len(source.stdout) > 512 * 1024:
+        return None
+    try:
+        lock = json.loads(source.stdout)
+        nodes = lock["nodes"]
+        root = nodes[lock["root"]]["inputs"]["nixer"]
+        pinned = nodes[root]["locked"]
+        commit = pinned["rev"]
+    except (ValueError, TypeError, KeyError, IndexError):
+        return None
+    if not (
+        isinstance(pinned, dict) and pinned.get("type") == "github"
+        and pinned.get("owner") == "heimgewebe"
+        and pinned.get("repo") == "nixer"
+        and isinstance(commit, str)
+        and re.fullmatch(r"[0-9a-f]{40}", commit)
+    ):
+        return None
+    target_root = REPOS_ROOT / "nixer"
+    if not target_root.is_dir() or target_root.is_symlink():
+        return None
+    remote = run(
+        ["git", "-C", str(target_root), "remote", "get-url", "origin"],
+        check=False,
+    )
+    if remote.returncode != 0 or parse_github_remote(remote.stdout.strip()) != (
+        "heimgewebe", "nixer",
+    ):
+        return None
+    # Pin from source *Git object*, not mutable Nixer HEAD or remote main.
+    return f"heimgewebe/nixer={target_root}@{commit}"
+
+
 def build_refresh_command(
     *,
     source_wt: Path,
@@ -6023,11 +6193,324 @@ def build_refresh_command(
         "--split-size",
         config.split_size,
     ]
+    for excluded_dir in config.excluded_root_dirs:
+        command.extend(["--exclude-root-dir", excluded_dir])
     if config.redact_secrets:
         command.append("--redact-secrets")
     if config.language_structure:
         command.append("--language-structure")
+    flake_target = _flakeref_target_for_published_heim_pc(
+        source_wt, registry_repository,
+    )
+    if flake_target is not None:
+        command.extend([
+            "--flake-source-repo", "heimgewebe/heim-pc",
+            "--flake-target", flake_target,
+        ])
     return command
+
+
+
+# Events are derived from authenticated GitHub REST reads, never caller-supplied
+# webhook/CI identifiers.  The existing fleet timer and source snapshot remain
+# the only scheduler and publication authorities.
+AUTH_EVENT_MAX_PER_RUN = 16
+AUTH_EVENT_MAX_RECEIPTS = 512
+
+
+def _github_event_api_get(endpoint: str) -> tuple[dict[str, Any], str]:
+    """Read one bounded provider object through the operator's logged-in gh."""
+    try:
+        call = subprocess.run(
+            ["gh", "api", "--method", "GET", endpoint],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=False, timeout=35,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("authenticated_github_rest_unavailable") from exc
+    if call.returncode != 0:
+        # Never disclose gh stderr; authentication diagnostics may contain secrets.
+        raise RuntimeError("authenticated_github_rest_read_failed")
+    if len(call.stdout) > 512 * 1024:
+        raise RuntimeError("github_rest_payload_limit")
+    try:
+        record = json.loads(call.stdout)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("github_rest_invalid_json") from exc
+    if not isinstance(record, dict):
+        raise RuntimeError("github_rest_not_object")
+    return record, hashlib.sha256(call.stdout).hexdigest()
+
+
+def _github_event_unix(value: object) -> int:
+    if not isinstance(value, str):
+        raise RuntimeError("github_event_time_missing")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError("timezone missing")
+        stamp = int(parsed.timestamp())
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("github_event_time_invalid") from exc
+    if stamp < 0 or stamp > int(time.time()):
+        raise RuntimeError("github_event_time_future_or_invalid")
+    return stamp
+
+
+def _authenticated_fleet_event_handoff(
+    entry: RepoEntry, *, source_sha: str, source_wt: Path,
+    manifest_path: str,
+) -> dict[str, object]:
+    """Derive bounded events from GH API; pin manifest for full write/read cycle.
+
+    This is publisher-authenticated API provenance, not signed-webhook evidence.
+    The event adapter independently labels its input caller-supplied.
+    """
+    from merger.repoground.core.agent_evidence_pack import _bundle_identity
+    from merger.repoground.core.event_handoff import (
+        publish_event, read_event_receipt, reuse_event_evidence_packs,
+    )
+    from merger.repoground.core.manifest_snapshot import (
+        manifest_snapshot, use_manifest_binding,
+    )
+
+    repo_slug = f"{entry.owner}/{entry.repo}"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug):
+        raise RuntimeError("invalid_github_repository_identity")
+    if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+        raise RuntimeError("invalid_observed_source_sha")
+    snapshot = manifest_snapshot(manifest_path)
+    outbox = STATE_ROOT / "authenticated-event-outbox" / (
+        safe_segment(entry.owner) + "__" + safe_segment(entry.repo)
+    )
+    results: list[dict[str, object]] = []
+    with use_manifest_binding(snapshot.binding), reuse_event_evidence_packs():
+        # Public GitHub resources may be readable anonymously. GET /user must
+        # succeed under the same gh credential context before the bridge
+        # claims an authenticated provider API observation.
+        principal, principal_response_sha = _github_event_api_get("/user")
+        principal_login = principal.get("login")
+        principal_id = principal.get("id")
+        if (
+            not isinstance(principal_login, str)
+            or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", principal_login)
+            or type(principal_id) is not int or principal_id <= 0
+        ):
+            raise RuntimeError("authenticated_github_principal_invalid")
+        principal_sha256 = hashlib.sha256(
+            json.dumps(
+                {"login": principal_login, "id": principal_id},
+                sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        bundle, _gaps = _bundle_identity(manifest_path)
+        if bundle.get("status") != "available" or bundle.get("source_commit") != source_sha:
+            raise RuntimeError("event_bundle_source_revision_mismatch")
+
+        def store(event: dict[str, object], authority: str, provider_sha: str) -> None:
+            identity = {
+                "event_type": event["event_type"], "event_id": event["event_id"],
+                "repository": event["repository"],
+            }
+            key = hashlib.sha256(
+                json.dumps(identity, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            existing = read_event_receipt(outbox_root=outbox, event_key=key)
+            if existing.get("status") == "available":
+                old_event = existing["receipt"]["event"]
+                # Preserve initial publisher-observed time across subsequent
+                # hourly polls. A changed remote payload remains a collision.
+                old_seen = old_event.get("publisher_observed_at_unix")
+                if type(old_seen) is int:
+                    event["publisher_observed_at_unix"] = old_seen
+            else:
+                if sum(
+                    1 for _ in outbox.glob("event-*.json")
+                ) >= AUTH_EVENT_MAX_RECEIPTS:
+                    raise RuntimeError("event_outbox_capacity_requires_operator_retention")
+                event["publisher_observed_at_unix"] = int(time.time())
+            if event["publisher_observed_at_unix"] < event["source_occurred_at_unix"]:
+                raise RuntimeError("event_timing_before_source")
+            outcome = publish_event(
+                event=event, repo_root=source_wt, outbox_root=outbox,
+                bundle_manifest=manifest_path,
+            )
+            if outcome["status"] not in {"published", "deduplicated"}:
+                raise RuntimeError("event_handoff_failed:" + str(outcome.get("reason")))
+            readback = read_event_receipt(outbox_root=outbox, event_key=key)
+            if readback.get("status") != "available":
+                raise RuntimeError("event_receipt_readback_failed")
+            receipt = readback["receipt"]
+            if receipt.get("bundle_revision_alignment") != "matches_target_revision":
+                raise RuntimeError("event_receipt_bundle_source_mismatch")
+            receipt_bundle = receipt.get("evidence_pack", {}).get("bundle")
+            receipt_manifest_sha = (
+                receipt_bundle.get("manifest_sha256")
+                if isinstance(receipt_bundle, dict) else None
+            )
+            if (
+                not isinstance(receipt_manifest_sha, str)
+                or re.fullmatch(r"[0-9a-f]{64}", receipt_manifest_sha) is None
+            ):
+                raise RuntimeError("event_receipt_manifest_binding_missing")
+            results.append({
+                "kind": event["event_type"], "event_key": key,
+                "status": outcome["status"],
+                "receipt_sha256": readback["receipt_sha256"],
+                "provider_authority": authority,
+                "provider_response_sha256": provider_sha,
+                "source_revision": source_sha,
+                # A duplicate returns the original immutable receipt, which
+                # may predate today's manifest generation at the same commit.
+                # Never relabel it with a later publication's SHA.
+                "bundle_manifest_sha256": receipt_manifest_sha,
+                "observed_manifest_sha256": snapshot.binding.sha256,
+                "bundle_generation_binding": (
+                    "current" if receipt_manifest_sha == snapshot.binding.sha256
+                    else "existing_receipt_generation"
+                ),
+                "authenticated_principal_sha256": principal_sha256,
+                "authenticated_principal_response_sha256": principal_response_sha,
+                "lag_seconds": receipt["delivery_timing"].get("lag_seconds"),
+            })
+
+        endpoint = f"/repos/{entry.owner}/{entry.repo}"
+        commit, commit_sha = _github_event_api_get(
+            f"{endpoint}/git/commits/{source_sha}"
+        )
+        if commit.get("sha") != source_sha:
+            raise RuntimeError("github_commit_source_identity_mismatch")
+        parents = commit.get("parents")
+        if not isinstance(parents, list) or not parents:
+            raise RuntimeError("github_commit_parent_unavailable")
+        parent_sha = parents[0].get("sha") if isinstance(parents[0], dict) else None
+        if not isinstance(parent_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", parent_sha):
+            raise RuntimeError("github_commit_parent_invalid")
+        committer = commit.get("committer")
+        occurred = _github_event_unix(
+            committer.get("date") if isinstance(committer, dict) else None
+        )
+        store({
+            "event_type": "git.commit", "event_id": "gh:commit:" + source_sha,
+            "repository": repo_slug, "base_revision": parent_sha,
+            "target_revision": source_sha,
+            "source_occurred_at_unix": occurred,
+        }, "authenticated_github_git_commit_rest", commit_sha)
+
+        checks, checks_sha = _github_event_api_get(
+            f"{endpoint}/commits/{source_sha}/check-runs?per_page={AUTH_EVENT_MAX_PER_RUN}"
+        )
+        check_runs = checks.get("check_runs")
+        total_count = checks.get("total_count")
+        if not isinstance(check_runs, list) or type(total_count) is not int:
+            raise RuntimeError("github_check_run_response_invalid")
+        if len(check_runs) > AUTH_EVENT_MAX_PER_RUN:
+            raise RuntimeError("github_check_run_batch_exceeded")
+        skipped = 0
+        for check in check_runs:
+            if not isinstance(check, dict) or check.get("head_sha") != source_sha:
+                raise RuntimeError("github_check_run_source_identity_mismatch")
+            if check.get("status") != "completed":
+                skipped += 1
+                continue
+            check_id = check.get("id")
+            conclusion = check.get("conclusion")
+            if type(check_id) is not int or check_id <= 0:
+                raise RuntimeError("github_check_run_id_invalid")
+            if conclusion not in {
+                "success", "failure", "cancelled", "skipped", "timed_out",
+                "neutral", "action_required",
+            }:
+                skipped += 1
+                continue
+            store({
+                "event_type": "ci.completed",
+                "event_id": f"gh:check-run:{check_id}",
+                "repository": repo_slug, "base_revision": parent_sha,
+                "target_revision": source_sha, "check_id": str(check_id),
+                "ci_conclusion": conclusion,
+                "source_occurred_at_unix": _github_event_unix(
+                    check.get("completed_at")
+                ),
+            }, "authenticated_github_check_runs_rest", checks_sha)
+    return {
+        "status": "partial" if total_count > AUTH_EVENT_MAX_PER_RUN or skipped else "ok",
+        "provider": "github_rest_via_authenticated_gh_cli",
+        "events": results, "check_runs_total": total_count,
+        "check_runs_skipped_or_unfinished": skipped,
+        "check_runs_truncated": total_count > AUTH_EVENT_MAX_PER_RUN,
+        "outbox": str(outbox),
+        "does_not_establish": [
+            "signed_webhook_receipt", "review_verdict", "test_sufficiency",
+            "automatic_merge_or_deploy", "full_check_run_history",
+        ],
+    }
+
+
+def _attempt_authenticated_fleet_handoff(
+    entry: RepoEntry, *, source_sha: str, source_wt: Path,
+    manifest_path: str | None,
+) -> dict[str, object]:
+    if not manifest_path:
+        return {"status": "blocked", "reason": "published_bundle_manifest_unavailable"}
+    try:
+        return _authenticated_fleet_event_handoff(
+            entry, source_sha=source_sha,
+            source_wt=source_wt, manifest_path=manifest_path,
+        )
+    except (RuntimeError, ValueError, OSError) as exc:
+        return {"status": "blocked", "reason": str(exc)[:200]}
+
+
+
+def _disabled_authenticated_fleet_handoff() -> dict[str, object]:
+    return {
+        "status": "disabled_by_policy",
+        "reason": "automatic_authenticated_events_disabled",
+        "continuous_history_coverage": "not_claimed",
+        "historical_receipts": "preserved",
+    }
+
+
+def _unchanged_authenticated_event_with_prune(
+    entry: RepoEntry, *, ref_segment: str, source_sha: str,
+    manifest_path: str | None, authenticated_events_enabled: bool = True,
+) -> dict[str, object]:
+    """Reuse normal bounded revision-worktree cleanup after unchanged polls.
+
+    A dirty canonical checkout may need a clean recovery worktree. Never
+    reset the dirty source; prune only clean, idle and unleased *older*
+    recovery worktrees through the already established publisher policy.
+    This cleanup also runs when an authenticated event is blocked.
+    When disabled, no event-specific source worktree is needed or created.
+    """
+    if not authenticated_events_enabled:
+        return {
+            "authenticated_events": _disabled_authenticated_fleet_handoff(),
+            "source_worktree_prune": {
+                "status": "not_needed", "reason": "event_handoff_disabled",
+            },
+            "prune_failed": False,
+        }
+    current = ensure_source_worktree(entry, ref_segment, source_sha)
+    event_result = _attempt_authenticated_fleet_handoff(
+        entry, source_sha=source_sha,
+        source_wt=current, manifest_path=manifest_path,
+    )
+    try:
+        prune_report = prune_obsolete_revision_source_worktrees(
+            entry, ref_segment, current,
+        )
+        prune_failed = False
+    except Exception as exc:
+        prune_report = {"status": "warn", "error": str(exc)[:2000]}
+        prune_failed = True
+    return {
+        "authenticated_events": event_result,
+        "source_worktree_prune": prune_report,
+        "prune_failed": prune_failed,
+    }
 
 
 def publish(
@@ -6255,6 +6738,109 @@ def managed_build_retain_mode(
     return 0
 
 
+
+def _pending_fleet_head_reconciliation() -> dict[str, object]:
+    """Compare GitHub HEAD and the full output fingerprint without rebuilding.
+
+    Reuse the existing authority, transport, fleet-membership and state rules;
+    the canonical hourly publisher separately handles new same-SHA CI events,
+    retention and authenticated event backlog.
+    """
+    entries = discover()
+    membership = load_authoritative_fleet_membership()
+    selected, missing, _excluded = select_authoritative_fleet_entries(
+        entries, membership,
+    )
+    tool_sha, generator_sha = ensure_tool_worktree()
+    pending: list[str] = []
+    errors: list[dict[str, str]] = [
+        {"repo":key, "reason":"fleet_member_checkout_missing"} for key in missing
+    ]
+    for entry in prioritize_generator_repository(selected):
+        try:
+            _remote_ref, branch, source_sha = remote_head_for_entry(entry)
+            fingerprint, _identity = build_fingerprint(
+                source_sha=source_sha,
+                generator_inputs_sha=generator_sha,
+                publication_repository=publication_repository(entry),
+                config=publication_config(entry),
+            )
+            stored = load_state(state_path(entry, safe_segment(branch)))
+            if not stored or stored.get("fingerprint") != fingerprint:
+                pending.append(entry.key)
+        except (RuntimeError, ValueError, OSError) as exc:
+            errors.append({"repo":entry.key, "reason": str(exc)[:250]})
+    return {
+        "status": "ok" if not errors else "partial",
+        "count": len(selected) + len(missing),
+        "generator_commit": tool_sha,
+        "generator_inputs_sha": generator_sha,
+        "pending_repositories": pending,
+        "errors": errors,
+    }
+
+
+def reconcile_fleet_heads(
+    *, retention: int, limit: int, authenticated_events_enabled: bool = True,
+) -> int:
+    """Level-triggered cheap merge probe; use the existing writer for effects.
+
+    The probe owns the normal fleet lock only during its own Git/fingerprint
+    observation. The real publisher reacquires that same lock before changing
+    any publication. A busy result is a deferral, never a freshness ACK.
+    """
+    lock = acquire_lock()
+    if lock is None:
+        print(json.dumps({
+            "status": "busy", "mode": "head-reconcile",
+            "reason": "fleet publisher already running",
+            "needs_retry": True,
+        }, sort_keys=True))
+        return 0
+    try:
+        observed = _pending_fleet_head_reconciliation()
+    except Exception as exc:
+        print(json.dumps({
+            "status": "error", "mode": "head-reconcile",
+            "phase": "head_probe", "error": str(exc)[:1000],
+        }, sort_keys=True))
+        return 1
+    finally:
+        lock.close()
+
+    pending = observed["pending_repositories"]
+    errors = observed["errors"]
+    if not pending:
+        print(json.dumps({
+            **observed,
+            "status": "error" if errors else "unchanged",
+            "mode": "head-reconcile",
+            "published": 0,
+        }, sort_keys=True))
+        return 1 if errors else 0
+
+    log("HEAD-RECONCILE " + json.dumps({
+        "pending_repositories": pending,
+        "probe_errors": errors,
+        "generator_commit": observed["generator_commit"],
+    }, sort_keys=True))
+    publisher_args = ["--if-changed", "--retention", str(retention)]
+    if not authenticated_events_enabled:
+        publisher_args.append("--no-authenticated-events")
+    if limit:
+        publisher_args.extend(["--limit", str(limit)])
+    for key in pending:
+        publisher_args.extend(["--repo", key])
+    result = main(publisher_args)
+    if errors:
+        print(json.dumps({
+            "status": "partial", "mode": "head-reconcile",
+            "probe_errors": errors, "publication_returncode": result,
+        }, sort_keys=True))
+        return result or 1
+    return result
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", action="store_true")
@@ -6264,6 +6850,11 @@ def main(argv: list[str]) -> int:
         help=argparse.SUPPRESS,
     )
     parser.add_argument("--if-changed", action="store_true")
+    parser.add_argument(
+        "--no-authenticated-events", action="store_true",
+        help="Skip automatic Git/CI event handoff; preserve historical receipts",
+    )
+    parser.add_argument("--reconcile-heads", action="store_true")
     parser.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--force-republish", action="store_true")
     parser.add_argument("--record-managed-build-retain", action="store_true")
@@ -6343,6 +6934,17 @@ def main(argv: list[str]) -> int:
     )
     if args.apply_prune and not cleanup_requested:
         parser.error("--apply-prune requires a prune or reconciliation mode")
+    if args.reconcile_heads:
+        if (
+            args.inventory or args.repo_keys or args.force_republish
+            or args.record_managed_build_retain or args.if_changed
+            or cleanup_requested or args.apply_prune
+        ):
+            parser.error("--reconcile-heads requires only retention/limit options")
+        return reconcile_fleet_heads(
+            retention=args.retention, limit=args.limit,
+            authenticated_events_enabled=not args.no_authenticated_events,
+        )
     if cleanup_requested:
         cleanup_lock = acquire_lock()
         if cleanup_lock is None:
@@ -6504,6 +7106,8 @@ def main(argv: list[str]) -> int:
             print(json.dumps(summary, indent=2, sort_keys=True))
             return 1
         changed = published = skipped = queued = retained = deferred = 0
+        event_blocked = 0
+        event_partial = 0
         failed = len(missing_fleet_members)
         prune_failed = 0
         details: list[dict[str, object]] = [
@@ -6552,15 +7156,34 @@ def main(argv: list[str]) -> int:
                         remote_ref=remote_ref,
                         published_now=False,
                     )
-                    details.append(
-                        {
-                            "repo": entry.key,
-                            "status": "unchanged",
-                            "source_sha": source_sha,
-                            "fingerprint": fingerprint,
-                            "freshness": "fresh",
-                        }
-                    )
+                    unchanged_detail: dict[str, object] = {
+                        "repo": entry.key,
+                        "status": "unchanged", "source_sha": source_sha,
+                        "fingerprint": fingerprint, "freshness": "fresh",
+                    }
+                    try:
+                        if not state or state.get("source_commit") != source_sha:
+                            raise RuntimeError("unchanged_event_source_not_current")
+                        outcome = _unchanged_authenticated_event_with_prune(
+                            entry, ref_segment=ref_segment,
+                            source_sha=source_sha,
+                            manifest_path=state.get("manifest_path"),
+                            authenticated_events_enabled=not args.no_authenticated_events,
+                        )
+                        event_result = outcome["authenticated_events"]
+                        unchanged_detail["source_worktree_prune"] = outcome[
+                            "source_worktree_prune"
+                        ]
+                        if outcome["prune_failed"]:
+                            prune_failed += 1
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        event_result = {"status": "blocked", "reason": str(exc)[:200]}
+                    unchanged_detail["authenticated_events"] = event_result
+                    if event_result["status"] == "blocked":
+                        event_blocked += 1
+                    elif event_result["status"] == "partial":
+                        event_partial += 1
+                    details.append(unchanged_detail)
                     continue
                 changed += 1
                 if args.limit and published >= args.limit:
@@ -6574,6 +7197,7 @@ def main(argv: list[str]) -> int:
                         }
                     )
                     continue
+                refresh_started = time.perf_counter()
                 (
                     data,
                     out_dir,
@@ -6592,6 +7216,8 @@ def main(argv: list[str]) -> int:
                         config=config,
                     )
                 )
+                refresh_seconds = round(time.perf_counter() - refresh_started, 3)
+                state_started = time.perf_counter()
                 write_state(
                     publication_state_path,
                     fingerprint=fingerprint,
@@ -6608,6 +7234,22 @@ def main(argv: list[str]) -> int:
                     published_now=True,
                 )
                 clear_active_publication_lease(active_lease)
+                state_seconds = round(time.perf_counter() - state_started, 3)
+                event_started = time.perf_counter()
+                event_result = (
+                    _disabled_authenticated_fleet_handoff()
+                    if args.no_authenticated_events
+                    else _attempt_authenticated_fleet_handoff(
+                        entry, source_sha=source_sha, source_wt=source_wt,
+                        manifest_path=manifest_path,
+                    )
+                )
+                event_seconds = round(time.perf_counter() - event_started, 3)
+                if event_result["status"] == "blocked":
+                    event_blocked += 1
+                elif event_result["status"] == "partial":
+                    event_partial += 1
+                source_prune_started = time.perf_counter()
                 try:
                     source_prune_report = prune_obsolete_revision_source_worktrees(
                         entry, ref_segment, source_wt
@@ -6619,7 +7261,9 @@ def main(argv: list[str]) -> int:
                         "error": str(exc)[:2000],
                     }
                     log(f"SOURCE-PRUNE-FAILED {entry.key}: {exc}")
+                source_prune_seconds = round(time.perf_counter() - source_prune_started, 3)
                 published += 1
+                retention_started = time.perf_counter()
                 try:
                     prune_report = prune_current_group(
                         out_dir.parent,
@@ -6636,6 +7280,7 @@ def main(argv: list[str]) -> int:
                         "error": str(exc)[:2000],
                     }
                     log(f"PRUNE-FAILED {entry.key}: {exc}")
+                retention_seconds = round(time.perf_counter() - retention_started, 3)
                 generated = None
                 publication = data.get("publication")
                 if isinstance(publication, dict):
@@ -6648,10 +7293,18 @@ def main(argv: list[str]) -> int:
                     "source_sha": source_sha,
                     "fingerprint": fingerprint,
                     "generatedAt": generated,
+                    "phase_seconds": {
+                        "refresh": refresh_seconds,
+                        "publication_state": state_seconds,
+                        "authenticated_events": event_seconds,
+                        "source_worktree_prune": source_prune_seconds,
+                        "retention_prune": retention_seconds,
+                    },
                     "publication_dir": str(out_dir),
                     "prune": prune_report,
                     "source_worktree": str(source_wt),
                     "source_worktree_prune": source_prune_report,
+                    "authenticated_events": event_result,
                 }
                 details.append(published_detail)
             except ManagedWorktreeDirtyError as exc:
@@ -6696,7 +7349,7 @@ def main(argv: list[str]) -> int:
                 details.append(failed_detail)
                 log(f"FAILED {entry.key}: {exc}")
         summary: dict[str, object] = {
-            "status": "warn" if failed or retained or deferred else "ok",
+            "status": "warn" if failed or retained or deferred or event_blocked or event_partial else "ok",
             "mode": mode,
             "count": total_count,
             "changed": changed,
@@ -6707,6 +7360,14 @@ def main(argv: list[str]) -> int:
             "deferred": deferred,
             "failed": failed,
             "prune_failed": prune_failed,
+            "authenticated_event_blocked": event_blocked,
+            "authenticated_event_partial": event_partial,
+            "authenticated_event_delivery": (
+                "disabled_by_policy" if args.no_authenticated_events
+                else "blocked" if event_blocked
+                else "partial" if event_partial
+                else "enabled_best_effort"
+            ),
             "retention": args.retention,
             "tool_sha": tool_sha,
             "generator_inputs_sha": generator_sha,
@@ -6740,7 +7401,9 @@ def main(argv: list[str]) -> int:
             )
         )
         print(json.dumps(summary, indent=2, sort_keys=True))
-        return 0 if failed == 0 else 1
+        # Activated event delivery is a separate required channel: a blocked
+        # outbox must not look like a successful systemd run.
+        return 0 if failed == 0 and event_blocked == 0 else 1
     finally:
         lock.close()
 

@@ -33,9 +33,18 @@ def _write_bundle(
     created_at: str,
     run_id: str,
     output_status: str = "pass",
-    remote: str = "git@github.com:heimgewebe/repoground.git",
+    remote: str | None = "git@github.com:heimgewebe/repoground.git",
+    name: str = "heimgewebe__repoground__main",
 ) -> Path:
     bundle_dir = root / directory
+    repository = {
+        "name": name,
+        "git_commit": "a" * 40,
+        "git_dirty": False,
+        "provenance_status": "present",
+    }
+    if remote is not None:
+        repository["repo_remote"] = remote
     output_path = bundle_dir / f"{stem}.output_health.json"
     output_bytes, output_sha = _write_json(
         output_path,
@@ -51,15 +60,7 @@ def _write_bundle(
             "run_id": run_id,
             "created_at": created_at,
             "snapshot_provenance": {
-                "repositories": [
-                    {
-                        "name": "heimgewebe__repoground__main",
-                        "repo_remote": remote,
-                        "git_commit": "a" * 40,
-                        "git_dirty": False,
-                        "provenance_status": "present",
-                    }
-                ]
+                "repositories": [repository]
             },
             "artifacts": [
                 {
@@ -134,6 +135,81 @@ def test_manifest_repo_identities_prefer_explicit_remote():
         }
     )
     assert identities == ["right-owner/repoground"]
+
+
+def test_manifest_repo_aliases_match_remote_less_owner_repo_identity():
+    document = {
+        "snapshot_provenance": {
+            "repositories": [{"name": "heimgewebe__legacy"}]
+        }
+    }
+
+    assert manifest_repo_identities(document) == ["heimgewebe/legacy"]
+    assert manifest_repo_aliases(document) == [
+        "heimgewebe/legacy",
+        "heimgewebe__legacy",
+        "legacy",
+    ]
+
+
+def test_short_repo_selector_selects_remote_less_owner_repo_publication(tmp_path):
+    manifest = _write_bundle(
+        tmp_path,
+        directory="heimgewebe__legacy/main/run",
+        stem="legacy-main_merge",
+        created_at="2026-11-07T19:00:00Z",
+        run_id="legacy-run",
+        remote=None,
+        name="heimgewebe__legacy",
+    )
+
+    for requested_stem in (None, "legacy-main", "legacy-main_merge"):
+        selection = select_bundle_manifest(
+            tmp_path, repo="legacy", stem=requested_stem
+        )
+        assert selection["status"] == "available"
+        assert selection["selected"]["manifest_path"] == str(manifest.resolve())
+        assert selection["selected"]["repo_identities"] == ["heimgewebe/legacy"]
+    assert select_bundle_manifest(tmp_path, repo="heimgewebe/legacy")[
+        "selected"
+    ]["manifest_path"] == str(manifest.resolve())
+
+
+def test_short_repo_selector_rejects_remote_less_owner_repo_collision(tmp_path):
+    first = _write_bundle(
+        tmp_path,
+        directory="heimgewebe__legacy/main/run",
+        stem="legacy-main",
+        created_at="2026-11-07T19:00:00Z",
+        run_id="heimgewebe-run",
+        remote=None,
+        name="heimgewebe__legacy",
+    )
+    second = _write_bundle(
+        tmp_path,
+        directory="other-owner__legacy/main/run",
+        stem="other-main",
+        created_at="2026-11-07T20:00:00Z",
+        run_id="other-owner-run",
+        remote=None,
+        name="other-owner__legacy",
+    )
+
+    short = select_bundle_manifest(tmp_path, repo="legacy")
+
+    assert short["status"] == "ambiguous"
+    assert short["reason"] == "repository_identity_ambiguous"
+    assert short["selected"] is None
+    assert short["repo_identity_groups"] == [
+        "heimgewebe/legacy",
+        "other-owner/legacy",
+    ]
+    assert select_bundle_manifest(tmp_path, repo="legacy", stem="legacy-main")[
+        "selected"
+    ]["manifest_path"] == str(first.resolve())
+    assert select_bundle_manifest(tmp_path, repo="other-owner/legacy")[
+        "selected"
+    ]["manifest_path"] == str(second.resolve())
 
 
 def test_short_repo_selector_fails_closed_across_owners(tmp_path):
@@ -606,6 +682,81 @@ def test_catalog_rejects_open_time_escape_exchange_and_restore_before_read(
         for text in ("cannot be read", "identity changed")
     )
     assert str(external.resolve()) not in json.dumps(catalog, sort_keys=True)
+
+def test_publication_stem_alias_selects_same_healthy_merge_manifest(tmp_path):
+    publication_stem = "heimgewebe__repoground__main--" + "a" * 40 + "-max-261107-1928"
+    manifest_stem = publication_stem + "_merge"
+    manifest = _write_bundle(
+        tmp_path,
+        directory="heimgewebe__repoground/main/publication",
+        stem=manifest_stem,
+        created_at="2026-11-07T19:28:50Z",
+        run_id="source-bound-publication",
+    )
+    catalog = discover_bundle_catalog(tmp_path)
+    assert [item["stem"] for item in catalog["candidates"]] == [manifest_stem]
+
+    for requested_stem in (manifest_stem, publication_stem):
+        selection = select_bundle_manifest(
+            tmp_path, repo="heimgewebe/repoground", stem=requested_stem
+        )
+        assert selection["status"] == "available"
+        assert selection["requested_stem"] == requested_stem
+        assert selection["selected"]["stem"] == manifest_stem
+        assert selection["selected"]["manifest_path"] == str(manifest.resolve())
+        assert selection["match_count"] == 1
+
+    for wrong_stem in (publication_stem[:-1], "a" * 40, manifest_stem + "_merge"):
+        assert select_bundle_manifest(
+            tmp_path, repo="heimgewebe/repoground", stem=wrong_stem
+        )["status"] == "missing"
+    assert select_bundle_manifest(
+        tmp_path, repo="other-owner/repoground", stem=publication_stem
+    )["status"] == "missing"
+
+
+def test_publication_stem_alias_does_not_bypass_unhealthy_exact_match(tmp_path):
+    _write_bundle(
+        tmp_path,
+        directory="repo/main/exact",
+        stem="same",
+        created_at="2026-11-07T19:00:00Z",
+        run_id="unhealthy-exact",
+        output_status="fail",
+    )
+    healthy = _write_bundle(
+        tmp_path,
+        directory="repo/main/alias",
+        stem="same_merge",
+        created_at="2026-11-07T20:00:00Z",
+        run_id="healthy-alias",
+    )
+
+    selected = select_bundle_manifest(
+        tmp_path, repo="heimgewebe/repoground", stem="same"
+    )
+    assert selected["status"] == "missing"
+    assert selected["reason"] == "no_matching_healthy_bundle"
+    assert select_bundle_manifest(
+        tmp_path, repo="heimgewebe/repoground", stem="same_merge"
+    )["selected"]["manifest_path"] == str(healthy.resolve())
+
+
+def test_publication_stem_alias_preserves_newest_identity_ambiguity(tmp_path):
+    for directory in ("repo/main/public-a", "repo/main/public-b"):
+        _write_bundle(
+            tmp_path,
+            directory=directory,
+            stem="duplicate_merge",
+            created_at="2026-11-07T19:28:50Z",
+            run_id="same-publication",
+        )
+    selection = select_bundle_manifest(
+        tmp_path, repo="heimgewebe/repoground", stem="duplicate"
+    )
+    assert selection["status"] == "ambiguous"
+    assert selection["reason"] == "newest_bundle_identity_ambiguous"
+    assert selection["selected"] is None
 
 
 def test_selector_skips_newer_unhealthy_bundle(tmp_path):

@@ -294,6 +294,368 @@ def test_remote_head_for_entry_rejects_checkout_local_transport_override(
         module.remote_head_for_entry(entry)
 
 
+def test_fleet_member_exact_partial_clone_origin_is_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_publisher()
+    repo, sha = initialize_repository(tmp_path, "member-partial-clone")
+    remote = "git@github.com:heimgewebe/member.git"
+    git(repo, "remote", "add", "origin", remote)
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+    entry = module.RepoEntry(
+        key="heimgewebe/member", owner="heimgewebe", repo="member",
+        path=repo, remote=remote,
+    )
+    module.assert_fleet_member_git_transport_safe(
+        repo, env=module._authority_git_env()
+    )
+
+    observed: list[tuple[Path, str, dict[str, str]]] = []
+
+    def safe_remote_head(
+        repo_path: Path, *, remote: str = "origin",
+        env: dict[str, str] | None = None,
+    ) -> tuple[str, str, str]:
+        assert isinstance(env, dict)
+        observed.append((repo_path, remote, env))
+        return "origin/main", "main", sha
+
+    monkeypatch.setattr(module, "remote_head", safe_remote_head)
+    assert module.remote_head_for_entry(entry) == ("origin/main", "main", sha)
+    assert len(observed) == 1
+    assert observed[0][0] == repo
+    assert observed[0][1] == entry.remote
+    assert observed[0][2]["GIT_CONFIG_NOSYSTEM"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("promisor", "filter_spec"),
+    [
+        (None, "blob:none"),
+        ("true", None),
+        ("false", "blob:none"),
+        ("true", "blob:limit=1024"),
+        ("true", "tree:0"),
+        ("true", "blob:none "),
+    ],
+)
+def test_fleet_member_partial_clone_must_be_exact_pair(
+    tmp_path: Path, promisor: str | None, filter_spec: str | None,
+) -> None:
+    module = load_publisher()
+    repo, _ = initialize_repository(tmp_path, "member-invalid-partial")
+    git(repo, "remote", "add", "origin", "git@github.com:heimgewebe/member.git")
+    if promisor is not None:
+        git(repo, "config", "remote.origin.promisor", promisor)
+    if filter_spec is not None:
+        git(repo, "config", "remote.origin.partialclonefilter", filter_spec)
+    with pytest.raises(
+        RuntimeError, match="unsafe local Git transport configuration"
+    ):
+        module.assert_fleet_member_git_transport_safe(
+            repo, env=module._authority_git_env()
+        )
+
+
+def test_fleet_member_partial_clone_rejects_duplicate_or_transport_override(
+    tmp_path: Path,
+) -> None:
+    module = load_publisher()
+    repo, _ = initialize_repository(tmp_path, "member-duplicate-partial")
+    git(repo, "remote", "add", "origin", "git@github.com:heimgewebe/member.git")
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+    git(repo, "config", "--add", "remote.origin.promisor", "true")
+    with pytest.raises(RuntimeError, match="unsafe local Git transport configuration"):
+        module.assert_fleet_member_git_transport_safe(
+            repo, env=module._authority_git_env()
+        )
+    git(repo, "config", "--unset-all", "remote.origin.promisor")
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.uploadpack", "/bin/false")
+    with pytest.raises(RuntimeError, match="unsafe local Git transport configuration"):
+        module.assert_fleet_member_git_transport_safe(
+            repo, env=module._authority_git_env()
+        )
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("remote.backup.promisor", "true"),
+        ("remote.backup.partialclonefilter", "blob:none"),
+        ("remote.origin.backup.promisor", "true"),
+        ("remote.Origin.promisor", "true"),
+        ("remote.Origin.partialclonefilter", "blob:none"),
+        ("remote.ORIGIN.promisor", "true"),
+        ("extensions.partialClone", "origin"),
+        ("extensions.partialClone", "backup"),
+    ],
+)
+def test_partial_clone_refuses_unvalidated_promisor_sources_before_worktree(
+    tmp_path: Path, key: str, value: str,
+) -> None:
+    module = load_publisher()
+    repo, sha = initialize_repository(tmp_path, "member-untrusted-promisor")
+    remote = "git@github.com:heimgewebe/member.git"
+    git(repo, "remote", "add", "origin", remote)
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+    if key.startswith("extensions."):
+        git(repo, "config", "core.repositoryformatversion", "1")
+    if key.startswith(("remote.Origin.", "remote.ORIGIN.")):
+        git(repo, "config", "remote.Origin.url", "ssh://attacker.invalid/repo")
+    git(repo, "config", key, value)
+
+    with pytest.raises(RuntimeError, match="unsafe local Git transport configuration"):
+        module.assert_fleet_member_git_transport_safe(
+            repo, env=module._authority_git_env(),
+        )
+    # The source-worktree path must refuse this before Git can lazily
+    # contact an unvalidated promisor remote with fleet credentials.
+    target = tmp_path / "managed-refused"
+    with pytest.raises(RuntimeError, match="unsafe local Git transport configuration"):
+        module.prepare_managed_worktree(
+            target, expected_repo=repo, target=sha,
+            authenticated_remote=remote,
+        )
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("case_alias", ["Origin", "ORIGIN"])
+def test_partial_clone_case_alias_only_cannot_impersonate_origin(
+    tmp_path: Path, case_alias: str,
+) -> None:
+    module = load_publisher()
+    repo, sha = initialize_repository(tmp_path, "member-case-alias-only")
+    remote = "git@github.com:heimgewebe/member.git"
+    git(repo, "remote", "add", "origin", remote)
+    # No remote.origin.promisor pair: the old lowercasing check treated this
+    # different Git remote subsection as the trusted origin's promisor pair.
+    git(repo, "config", f"remote.{case_alias}.url", "ssh://attacker.invalid/repo")
+    git(repo, "config", f"remote.{case_alias}.promisor", "true")
+    git(repo, "config", f"remote.{case_alias}.partialclonefilter", "blob:none")
+
+    with pytest.raises(RuntimeError, match="unsafe local Git transport configuration"):
+        module.assert_fleet_member_git_transport_safe(
+            repo, env=module._authority_git_env(),
+        )
+    target = tmp_path / "managed-case-rejected"
+    with pytest.raises(RuntimeError, match="unsafe local Git transport configuration"):
+        module.prepare_managed_worktree(
+            target, expected_repo=repo, target=sha,
+            authenticated_remote=remote,
+        )
+    assert not target.exists()
+
+
+def test_fleet_member_partial_clone_flags_in_worktree_scope_are_rejected(
+    tmp_path: Path,
+) -> None:
+    module = load_publisher()
+    repo, _ = initialize_repository(tmp_path, "member-worktree-partial")
+    git(repo, "remote", "add", "origin", "git@github.com:heimgewebe/member.git")
+    git(repo, "config", "extensions.worktreeConfig", "true")
+    git(repo, "config", "--worktree", "remote.origin.promisor", "true")
+    git(repo, "config", "--worktree", "remote.origin.partialclonefilter", "blob:none")
+    with pytest.raises(RuntimeError, match="unsafe worktree Git transport configuration"):
+        module.assert_fleet_member_git_transport_safe(
+            repo, env=module._authority_git_env()
+        )
+
+
+def test_partial_clone_source_worktree_reuses_authenticated_github_ssh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_publisher()
+    repo, sha = initialize_repository(tmp_path, "member-lazy-source")
+    remote = "git@github.com:heimgewebe/member.git"
+    git(repo, "remote", "add", "origin", remote)
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+    monkeypatch.setattr(module, "SOURCE_ROOT", tmp_path / "managed-sources")
+    entry = module.RepoEntry(
+        key="heimgewebe/member", owner="heimgewebe", repo="member",
+        path=repo, remote=remote,
+    )
+    bound_command = module._fleet_repo_ssh_env(remote=remote)["GIT_SSH_COMMAND"]
+    original_run = module.run
+    actual_commands: list[str] = []
+
+    def observe_run(argv, cwd=None, check=True, env=None):
+        if "worktree" in argv and "add" in argv:
+            assert isinstance(env, dict)
+            actual_commands.append(env["GIT_SSH_COMMAND"])
+        return original_run(argv, cwd=cwd, check=check, env=env)
+
+    monkeypatch.setattr(module, "run", observe_run)
+    source = module.ensure_source_worktree(entry, "main", sha)
+
+    assert source.is_dir()
+    assert actual_commands == [bound_command]
+    assert module.run(
+        ["git", "-C", str(source), "rev-parse", "HEAD"],
+        env=module._authority_git_env(),
+    ).stdout.strip() == sha
+
+
+@pytest.mark.parametrize(
+    ("worktree_key", "worktree_value"),
+    [
+        ("remote.backup.promisor", "true"),
+        ("remote.Origin.promisor", "true"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", "ssh://attacker.invalid/repo"),
+        ("extensions.partialClone", "backup"),
+    ],
+)
+def test_reused_partial_clone_worktree_rejects_own_transport_overrides(
+    tmp_path: Path, worktree_key: str, worktree_value: str,
+) -> None:
+    module = load_publisher()
+    repo, sha = initialize_repository(tmp_path, "member-reused-worktree")
+    remote = "git@github.com:heimgewebe/member.git"
+    git(repo, "remote", "add", "origin", remote)
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+    git(repo, "config", "extensions.worktreeConfig", "true")
+    # Git --worktree --list requires the per-worktree config file to exist.
+    git(repo, "config", "--worktree", "core.abbrev", "7")
+    target = tmp_path / "managed-existing"
+    git(repo, "worktree", "add", "--detach", str(target), sha)
+    git(target, "config", "--worktree", "core.abbrev", "7")
+    # The origin checkout itself remains valid; only this target is unsafe.
+    module.assert_fleet_member_git_transport_safe(
+        repo, env=module._authority_git_env(),
+    )
+    git(target, "config", "--worktree", worktree_key, worktree_value)
+    if worktree_key.startswith("remote.") and worktree_key != "remote.origin.promisor":
+        name = worktree_key.split(".")[1]
+        git(target, "config", "--worktree", f"remote.{name}.url", "ssh://attacker.invalid/repo")
+
+    with pytest.raises(RuntimeError, match="unsafe worktree Git transport configuration"):
+        module.prepare_managed_worktree(
+            target, expected_repo=repo, target=sha,
+            authenticated_remote=remote,
+        )
+    assert git(target, "rev-parse", "HEAD") == sha
+
+
+def test_reused_partial_clone_worktree_with_clean_config_is_accepted(
+    tmp_path: Path,
+) -> None:
+    module = load_publisher()
+    repo, sha = initialize_repository(tmp_path, "member-reused-clean-worktree")
+    remote = "git@github.com:heimgewebe/member.git"
+    git(repo, "remote", "add", "origin", remote)
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+    git(repo, "config", "extensions.worktreeConfig", "true")
+    # Git --worktree --list requires the per-worktree config file to exist.
+    git(repo, "config", "--worktree", "core.abbrev", "7")
+    target = tmp_path / "managed-clean"
+    git(repo, "worktree", "add", "--detach", str(target), sha)
+    git(target, "config", "--worktree", "core.abbrev", "7")
+    module.prepare_managed_worktree(
+        target, expected_repo=repo, target=sha, authenticated_remote=remote,
+    )
+    assert git(target, "rev-parse", "HEAD") == sha
+
+
+def test_partial_clone_worktree_rejects_origin_change_before_lazy_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_publisher()
+    repo, sha = initialize_repository(tmp_path, "member-lazy-origin-drift")
+    remote = "git@github.com:heimgewebe/member.git"
+    git(repo, "remote", "add", "origin", remote)
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+    git(repo, "remote", "set-url", "origin", "git@github.com:heimgewebe/other.git")
+    monkeypatch.setattr(module, "SOURCE_ROOT", tmp_path / "managed-sources")
+    entry = module.RepoEntry(
+        key="heimgewebe/member", owner="heimgewebe", repo="member",
+        path=repo, remote=remote,
+    )
+
+    with pytest.raises(RuntimeError, match="origin changed before source worktree"):
+        module.ensure_source_worktree(entry, "main", sha)
+    assert not list((tmp_path / "managed-sources").iterdir())
+
+
+@pytest.mark.parametrize("with_checkout_filter", [False, True])
+def test_https_partial_clone_source_preserves_bounded_credentials_and_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_checkout_filter: bool,
+) -> None:
+    module = load_publisher()
+    repo, sha = initialize_repository(tmp_path, "member-https-partial")
+    remote = "https://github.com/heimgewebe/member.git"
+    git(repo, "remote", "add", "origin", remote)
+    git(repo, "config", "remote.origin.promisor", "true")
+    git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+
+    home = tmp_path / "https-home"
+    home.mkdir(mode=0o700)
+    global_config = (
+        '[credential "https://github.com"]\n'
+        "    helper = /bin/true\n"
+        '[url "ssh://attacker.invalid/"]\n'
+        "    insteadOf = https://github.com/\n"
+    )
+    if with_checkout_filter:
+        global_config += (
+            '[filter "probe"]\n'
+            "    clean = /bin/cat\n"
+            "    smudge = /bin/cat\n"
+            "    required = true\n"
+        )
+    (home / ".gitconfig").write_text(global_config, encoding="utf-8")
+    (home / ".gitconfig").chmod(0o600)
+    askpass = home / "askpass.sh"
+    askpass.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    askpass.chmod(0o700)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_ASKPASS", str(askpass))
+
+    observed: list[dict[str, str | None]] = []
+    original = module.run
+
+    def observed_run(argv, cwd=None, check=True, env=None):
+        if "worktree" in argv and "add" in argv:
+            assert isinstance(env, dict)
+
+            def config_value(key: str) -> str:
+                return subprocess.run(
+                    ["/usr/bin/git", "config", "--get-all", key],
+                    env=env, text=True, capture_output=True, check=False,
+                ).stdout.strip()
+
+            observed.append({
+                "helper": config_value("credential.https://github.com.helper"),
+                "filter": config_value("filter.probe.smudge"),
+                "redirect": config_value("url.ssh://attacker.invalid/.insteadof"),
+                "askpass": env.get("GIT_ASKPASS"),
+                "nosystem": env.get("GIT_CONFIG_NOSYSTEM"),
+            })
+        return original(argv, cwd=cwd, check=check, env=env)
+
+    monkeypatch.setattr(module, "run", observed_run)
+    target = tmp_path / "https-managed"
+    module.prepare_managed_worktree(
+        target, expected_repo=repo, target=sha,
+        authenticated_remote=remote,
+    )
+    assert git(target, "rev-parse", "HEAD") == sha
+    assert observed == [{
+        "helper": "/bin/true",
+        "filter": "/bin/cat" if with_checkout_filter else "",
+        "redirect": "",
+        "askpass": str(askpass),
+        "nosystem": "1",
+    }]
+
+
 def test_remote_head_for_entry_allows_separate_pushurl(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2981,6 +3343,21 @@ def test_publication_config_uses_compact_daily_profile(tmp_path: Path) -> None:
         profile="agent-portable", language_structure=True
     )
     assert module.publication_config(default).as_dict()["language_structure"] is True
+    commonworld = module.RepoEntry(
+        key="heimgewebe/commonworld", owner="heimgewebe", repo="commonworld",
+        path=tmp_path / "commonworld",
+        remote="git@github.com:heimgewebe/commonworld.git",
+    )
+    config = module.publication_config(commonworld)
+    assert config.excluded_root_dirs == ("releases",)
+    assert config.as_dict()["excluded_root_dirs"] == ["releases"]
+    assert "excluded_root_dirs" not in module.publication_config(default).as_dict()
+    command = module.build_refresh_command(
+        source_wt=tmp_path / "commonworld", out_dir=tmp_path / "output",
+        registry_repository="heimgewebe__commonworld", ref_segment="main",
+        config=config,
+    )
+    assert command[command.index("--exclude-root-dir") + 1] == "releases"
 
 
 def test_fleet_refresh_command_explicitly_opts_into_language_structure(
@@ -3290,8 +3667,13 @@ def test_fingerprint_is_stable_and_covers_all_output_inputs() -> None:
     )
 
 
+@pytest.mark.parametrize("generator_relative", (
+    "merger/repoground/core/merge.py",
+    "merger/repoground/architecture/static_config_links.py",
+))
 def test_generator_inputs_sha_ignores_service_and_test_only_changes(
     tmp_path: Path,
+    generator_relative: str,
 ) -> None:
     module = load_publisher()
     repo, _ = initialize_repository(tmp_path, "lenskit")
@@ -3301,6 +3683,7 @@ def test_generator_inputs_sha_ignores_service_and_test_only_changes(
         "merger/repoground/cli/ground.py": "entrypoint\n",
         "merger/repoground/cli/cmd_ground.py": "command\n",
         "merger/repoground/core/merge.py": "generator v1\n",
+        "merger/repoground/architecture/static_config_links.py": "parser v1\n",
         "merger/repoground/contracts/bundle.json": "{}\n",
         "merger/repoground/retrieval/query.py": "query v1\n",
         "merger/repoground/service/app.py": "service v1\n",
@@ -3324,11 +3707,12 @@ def test_generator_inputs_sha_ignores_service_and_test_only_changes(
     git(repo, "commit", "-m", "non-generator changes")
     assert module.generator_inputs_sha(repo) == baseline
 
-    (repo / "merger/repoground/core/merge.py").write_text(
+    (repo / generator_relative).write_text(
         "generator v2\n", encoding="utf-8"
     )
     git(repo, "add", ".")
     git(repo, "commit", "-m", "generator change")
+    assert git(repo, "diff", "--name-only", "HEAD^", "HEAD") == generator_relative
     assert module.generator_inputs_sha(repo) != baseline
 
 
@@ -5014,6 +5398,8 @@ def test_runtime_has_one_hourly_changed_only_timer_and_no_force_fallback() -> No
     assert sorted(path.name for path in UNIT_DIR.iterdir()) == [
         "repoground-publish-fleet-watch.service",
         "repoground-publish-fleet-watch.timer",
+        "repoground-publish-head-watch.service",
+        "repoground-publish-head-watch.timer",
     ]
 
 
@@ -6194,6 +6580,8 @@ def test_regression_canonical_unit_names_and_installer_cutover_order() -> None:
     assert units == [
         "repoground-publish-fleet-watch.service",
         "repoground-publish-fleet-watch.timer",
+        "repoground-publish-head-watch.service",
+        "repoground-publish-head-watch.timer",
     ]
 
     installer = INSTALLER.read_text(encoding="utf-8")
@@ -6209,6 +6597,10 @@ def test_regression_canonical_unit_names_and_installer_cutover_order() -> None:
         "systemctl --user enable --now repoground-publish-fleet-watch.timer"
     )
     assert install_position < reload_position < enable_position
+    assert (
+        "systemctl --user enable --now repoground-publish-head-watch.timer"
+        in installer
+    )
 
 
 def test_dirty_managed_worktree_is_typed_and_preserved(tmp_path: Path) -> None:
@@ -6724,15 +7116,31 @@ def test_idempotent_second_run_does_not_publish_or_create_bundle(
     monkeypatch.setattr(module, "prune_current_group", lambda *args, **kwargs: {})
     monkeypatch.setattr(module, "discover", lambda: [entry])
 
-    argv = ["--repo", "heimgewebe/demo"]
+    # This fake source manifest cannot establish authenticated event delivery.
+    argv = ["--repo", "heimgewebe/demo", "--no-authenticated-events"]
     assert module.main(argv) == 0
     state_file = roots["state"] / "heimgewebe__demo__main.state.json"
     first = json.loads(state_file.read_text(encoding="utf-8"))
     version_parent = publication_root / "bundles" / "heimgewebe__demo" / "main"
     assert [path.name for path in version_parent.iterdir()] == ["20260714T100000Z"]
     assert len(publish_calls) == 1
+    published_detail = json.loads((roots["log"] / "fleet-last.json").read_text(
+        encoding="utf-8"
+    ))["details"][0]
+    assert published_detail["status"] == "published"
+    phase_seconds = published_detail["phase_seconds"]
+    assert set(phase_seconds) == {
+        "refresh", "publication_state", "authenticated_events",
+        "source_worktree_prune", "retention_prune",
+    }
+    assert all(isinstance(value, float) and value >= 0 for value in phase_seconds.values())
 
     assert module.main(argv) == 0
+    unchanged_detail = json.loads((roots["log"] / "fleet-last.json").read_text(
+        encoding="utf-8"
+    ))["details"][0]
+    assert unchanged_detail["status"] == "unchanged"
+    assert "phase_seconds" not in unchanged_detail
     second = json.loads(state_file.read_text(encoding="utf-8"))
     assert len(publish_calls) == 1
     assert [path.name for path in version_parent.iterdir()] == ["20260714T100000Z"]
@@ -7856,14 +8264,20 @@ def test_review_refresh_python_flags_preserve_only_tool_tree_imports(
     assert observed["user_site"] is False
 
 
+@pytest.mark.parametrize("target_relative", (
+    "merger/repoground/cli/ground.py",
+    "merger/repoground/architecture/static_config_links.py",
+))
 def test_review_generator_preflight_rejects_clean_filtered_bytes(
     tmp_path: Path,
+    target_relative: str,
 ) -> None:
     module = load_publisher()
     repo, _ = initialize_repository(tmp_path, "filtered-generator")
     for relative in (
         "merger/repoground/cli/ground.py",
         "merger/repoground/cli/cmd_ground.py",
+        "merger/repoground/architecture/static_config_links.py",
     ):
         path = repo / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -7876,9 +8290,9 @@ def test_review_generator_preflight_rejects_clean_filtered_bytes(
     attributes.write_text("*.py filter=casefixture\n", encoding="utf-8")
     git(repo, "config", "filter.casefixture.clean", "tr A-Z a-z")
     git(repo, "config", "filter.casefixture.smudge", "tr a-z A-Z")
-    target = repo / "merger/repoground/cli/ground.py"
+    target = repo / target_relative
     target.unlink()
-    git(repo, "checkout", "--", "merger/repoground/cli/ground.py")
+    git(repo, "checkout", "--", target_relative)
     assert target.read_text() == "CANONICAL\n"
     assert git(repo, "status", "--porcelain") == ""
     with pytest.raises(RuntimeError, match="materialized generator input differs"):
@@ -7954,3 +8368,29 @@ def test_review_membership_counts_excluded_checkouts_not_distinct_keys(
     assert selected == []
     assert missing == ["heimgewebe/member"]
     assert excluded == 2
+
+
+def test_bounded_git_fetch_oversize_returns_efbig_without_sigxfsz(
+    tmp_path: Path,
+) -> None:
+    module = load_publisher()
+    target = tmp_path / "oversized-git-pack"
+    script = (
+        "import errno, pathlib, sys\n"
+        "path = pathlib.Path(sys.argv[1])\n"
+        "try:\n"
+        "    path.write_bytes(b'X' * 8192)\n"
+        "except OSError as exc:\n"
+        "    if exc.errno != errno.EFBIG:\n"
+        "        raise\n"
+        "    print('EFBIG')\n"
+        "else:\n"
+        "    raise AssertionError('file-size cap bypassed')\n"
+    )
+    result = module._run_with_file_size_limit(
+        [sys.executable, "-c", script, str(target)],
+        env=os.environ.copy(),
+        max_file_bytes=4096,
+    )
+    assert result.stdout.strip() == "EFBIG"
+    assert target.stat().st_size <= 4096
